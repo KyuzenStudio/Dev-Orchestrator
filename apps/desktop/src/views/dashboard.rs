@@ -166,6 +166,11 @@ impl Workspace {
                             )
                             .child(div().flex_1().h(px(1.)).bg(rgb(BORDER)))
                             .child(
+                                button(cx, "Add Service", AddService)
+                                    .icon(IconName::Plus)
+                                    .disabled(self.locked() || board.services.len() >= 64),
+                            )
+                            .child(
                                 button(
                                     cx,
                                     if self.trusted {

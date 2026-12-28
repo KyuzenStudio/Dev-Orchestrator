@@ -3,6 +3,7 @@ use orchestrator_platform::process;
 pub mod logs;
 mod orchestration;
 pub mod projects;
+pub mod update;
 mod worker;
 pub use worker::*;
 #[cfg(test)]

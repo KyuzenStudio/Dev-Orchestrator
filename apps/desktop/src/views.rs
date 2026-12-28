@@ -1,5 +1,7 @@
 mod dashboard;
 mod diagnostics;
+mod form;
+mod settings;
 mod welcome;
 
 use crate::{
@@ -151,6 +153,7 @@ impl Render for Workspace {
                 .as_ref()
                 .map_or_else(|| self.welcome(cx), |board| self.dashboard_view(board, cx)),
             Page::Editor => self.editor_view(cx),
+            Page::Settings => self.settings_view(cx),
             _ => self.dialog(cx),
         };
         column()
@@ -449,7 +452,16 @@ impl Workspace {
 
     fn editor_view(&self, cx: &Context<Self>) -> Div {
         let busy = self.pending.is_some();
-        let diagnostics = self.editor.read(cx).diagnostics();
+        if let Some(form) = &self.form
+            && let Some(service) = &form.service
+        {
+            return self.service_view(form, service, cx);
+        }
+        let diagnostics = self
+            .editor
+            .read(cx)
+            .diagnostics()
+            .filter(|_| self.form.is_none());
         column()
             .flex_1()
             .p_5()
@@ -458,6 +470,50 @@ impl Workspace {
                 row()
                     .child(title("Configuration"))
                     .child(div().flex_1())
+                    .child(
+                        button(
+                            cx,
+                            if self.form.is_some() {
+                                "Edit TOML"
+                            } else {
+                                "Use form"
+                            },
+                            ToggleEditor,
+                        )
+                        .ghost()
+                        .disabled(busy),
+                    )
+                    .child(
+                        button(cx, "Discard & close", Show(Page::Home))
+                            .icon(IconName::Close)
+                            .disabled(busy),
+                    )
+                    .child(
+                        button(cx, "Validate", Validate)
+                            .icon(IconName::CircleCheck)
+                            .disabled(busy),
+                    )
+                    .child(
+                        button(cx, "Save", Save)
+                            .icon(IconName::Check)
+                            .primary()
+                            .tooltip("Ctrl+S")
+                            .disabled(busy),
+                    ),
+            )
+            .child(
+                row()
+                    .child(
+                        caption(
+                            self.editing
+                                .join("dev-orchestrator.toml")
+                                .display()
+                                .to_string(),
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                    )
                     .when_some(diagnostics.filter(|set| !set.is_empty()), |row, set| {
                         let first = set.iter().next().unwrap();
                         let position = first.diagnostic.range.start;
@@ -477,46 +533,26 @@ impl Workspace {
                                     });
                                 })),
                         )
-                    })
-                    .child(
-                        button(cx, "Discard & close", Show(Page::Home))
-                            .icon(IconName::Close)
-                            .disabled(busy),
-                    )
-                    .child(
-                        button(cx, "Validate", Validate)
-                            .icon(IconName::CircleCheck)
-                            .disabled(busy),
-                    )
-                    .child(
-                        button(cx, "Save", Save)
-                            .icon(IconName::Check)
-                            .primary()
-                            .tooltip("Ctrl+S")
-                            .disabled(busy),
-                    ),
+                    }),
             )
-            .child(caption(
-                self.editing
-                    .join("dev-orchestrator.toml")
-                    .display()
-                    .to_string(),
-            ))
-            .child(
-                caption(
-                    "Raw TOML may contain secrets. Changes require review before the next start.",
+            .when_some(self.form.as_ref(), |page, form| {
+                page.child(self.project_form(form, cx))
+            })
+            .when(self.form.is_none(), |page| {
+                page.child(
+                    caption("Raw TOML may contain secrets. Changes require review before the next start.")
+                        .text_color(rgb(WARNING)),
                 )
-                .text_color(rgb(WARNING)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .font_family(self.mono_font)
-                    .child(Editor::new(&self.editor).size_full().disabled(busy))
-                    .child(diagnostics::inline_hints(self.editor.clone())),
-            )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .font_family(self.mono_font)
+                        .child(Editor::new(&self.editor).size_full().disabled(busy))
+                        .child(diagnostics::inline_hints(self.editor.clone())),
+                )
+            })
     }
 
     fn dialog(&self, cx: &Context<Self>) -> Div {
@@ -573,11 +609,6 @@ impl Workspace {
                 .child(row().child(back).child(button(cx,"Stop all",Control(Action::Stop,None)).danger().disabled(busy))),
             Page::Exit=>panel.child(title("Close Dev Orchestrator?")).child("Stop all managed processes and discard any unsaved edits?")
                 .child(row().child(back).child(button(cx,"Stop and exit",Quit).danger().disabled(busy))),
-            Page::Settings=>panel.child(title("Workspace settings")).child("Service density  ·  applies to this window")
-                .child(row().child(button(cx,if self.compact{"Show details"}else{"Compact rows"},Compact)))
-                .child(caption(if self.dashboard.is_some() { "Ctrl+O   Add project      Ctrl+F   Search logs      Ctrl+S   Validate and save      Esc   Back" } else { "Ctrl+O   Open folder      Ctrl+N   New configuration      Ctrl+1–9   Recent projects      Esc   Back" }))
-                .child(caption("Logs stay in memory: 1,000 lines or 512 KiB. No automatic startup or readiness probes."))
-                .child(row().child(back)),
             _=>unreachable!(),
         };
         column()

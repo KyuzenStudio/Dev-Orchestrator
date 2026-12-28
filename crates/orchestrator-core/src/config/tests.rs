@@ -26,6 +26,64 @@ program = "demo"
 "#;
 
 #[test]
+fn form_creates_services_with_literal_values_and_no_placeholder() {
+    let text = FormDocument::empty("Demo");
+    let form = FormDocument::read(&text).unwrap();
+    assert!(form.services.is_empty());
+    let api = Service {
+        id: "api".into(),
+        name: "My API".into(),
+        program: "dotnet".into(),
+        args: vec![
+            "run".into(),
+            "--project".into(),
+            r".\folder with spaces\app".into(),
+            "".into(),
+        ],
+        env: BTreeMap::from([("DEMO".into(), "value = \"quoted\"".into())]),
+        endpoint: crate::Endpoint::parse("https://localhost:7000"),
+        startup_timeout_ms: Some(2000),
+        shutdown_timeout_ms: Some(1000),
+        ..Default::default()
+    };
+    let text = form.render("New name", Some((None, &api))).unwrap();
+    assert!(text.contains("[[services]]"), "{text}");
+    let form = FormDocument::read(&text).unwrap();
+    assert_eq!(form.services, std::slice::from_ref(&api));
+    assert!(form.render("Demo", Some((None, &api))).is_err());
+    let web = Service {
+        id: "web".into(),
+        name: "Web".into(),
+        program: "bun".into(),
+        depends_on: vec!["api".into()],
+        ..Default::default()
+    };
+    let text = form.render("New name", Some((None, &web))).unwrap();
+    let project = Project::parse(std::env::current_dir().unwrap(), &text).unwrap();
+    assert_eq!(project.name, "New name");
+    assert_eq!(project.levels, [vec![0], vec![1]]);
+}
+
+#[test]
+fn form_edits_preserve_comments_env_and_dependencies() {
+    let text = SAMPLE.replace("name = \"Database\"", "name = 'Database' # keep me");
+    let form = FormDocument::read(&text).unwrap();
+    assert_eq!(form.render("Demo", None).unwrap(), text);
+    let mut database = form.services[1].clone();
+    database.id = "storage".into();
+    database.name = "Storage".into();
+    database.env.insert("MODE".into(), "dev".into());
+    let updated = form.render("Demo", Some((Some(1), &database))).unwrap();
+    assert!(updated.contains("# keep me"));
+    assert!(updated.contains("[project]"));
+    let updated = FormDocument::read(&updated).unwrap();
+    assert_eq!(updated.services[1], database);
+    assert_eq!(updated.services[0].depends_on, ["storage"]);
+    assert_eq!(updated.services[0].env, form.services[0].env);
+    assert_eq!(updated.services[2], form.services[2]);
+}
+
+#[test]
 fn round_trip_and_plan() {
     let config: Config = toml::from_str(SAMPLE).unwrap();
     let encoded = toml::to_string(&config).unwrap();

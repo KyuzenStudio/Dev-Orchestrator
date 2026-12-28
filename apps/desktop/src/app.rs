@@ -1,4 +1,6 @@
 use crate::console::Console;
+use crate::form::{FieldAction, ProjectForm};
+use crate::updates::Updates;
 use gpui_kit::{
     base::input::{Diagnostic, DiagnosticSeverity, RopeExt},
     component::{
@@ -40,6 +42,12 @@ pub enum Intent {
     Arrange(PathBuf, ProjectChange),
     Remove(usize),
     Edit,
+    ToggleEditor,
+    AddService,
+    EditService(usize),
+    ChangeField(FieldAction),
+    CancelService,
+    ApplyService,
     Validate,
     Save,
     Approve(Option<Launch>),
@@ -55,6 +63,10 @@ pub enum Intent {
     Select(u64),
     Search,
     Compact,
+    CheckUpdates,
+    DownloadUpdate,
+    InstallUpdate,
+    DiscardUpdate,
     Dismiss,
 }
 
@@ -72,6 +84,9 @@ pub struct Workspace {
     pub problem: Option<String>,
     pub notice: String,
     pub editor: Entity<EditorState>,
+    pub form: Option<ProjectForm>,
+    candidate: Option<String>,
+    add_on_open: bool,
     pub editing: PathBuf,
     analysis: Option<Task<()>>,
     editor_subscription: Option<Subscription>,
@@ -79,6 +94,7 @@ pub struct Workspace {
     pub console: Console,
     pub split: Entity<ResizableState>,
     pub compact: bool,
+    pub updates: Updates,
     pub focus: FocusHandle,
     pub previous: Page,
 }
@@ -114,15 +130,23 @@ impl Workspace {
                 Request::Remove(self.projects[index].root.clone()),
                 "Removing",
             ),
-            Edit => self.submit(Request::Edit, "Opening editor"),
-            Validate => self.submit(
-                Request::Validate(self.editor.read(cx).value().to_string()),
-                "Validating",
-            ),
-            Save => self.submit(
-                Request::Save(self.editor.read(cx).value().to_string()),
-                "Saving",
-            ),
+            Edit | AddService if self.page == Page::Home => {
+                if !self.locked() {
+                    self.add_on_open = matches!(intent, AddService);
+                    self.submit(Request::Edit, "Opening editor");
+                }
+            }
+            Edit => return,
+            ToggleEditor | AddService | EditService(_) | ChangeField(_) | CancelService
+            | ApplyService | Validate | Save => {
+                if self.page == Page::Editor && self.pending.is_none() {
+                    self.problem = None;
+                    self.notice.clear();
+                    if let Err(error) = self.edit_configuration(intent, window, cx) {
+                        self.error(error);
+                    }
+                }
+            }
             Approve(launch) => {
                 if let Some(board) = &self.dashboard
                     && matches!(self.page, Page::Review(_))
@@ -193,6 +217,9 @@ impl Workspace {
             }
             Search => self.search.update(cx, |input, cx| input.focus(window, cx)),
             Compact => self.compact = !self.compact,
+            CheckUpdates | DownloadUpdate | InstallUpdate | DiscardUpdate => {
+                self.update_app(intent, cx)
+            }
             Dismiss => self.problem = None,
         }
         cx.notify();
@@ -213,9 +240,11 @@ impl Workspace {
                 Intent::Open(entry.root.clone())
             }
             (true, "o", Page::Home) if !self.locked() => Intent::Show(Page::Add),
+            (true, "s", Page::Editor) if self.editing_service() => Intent::ApplyService,
             (true, "s", Page::Editor) => Intent::Save,
             (true, "f", Page::Home) if self.dashboard.is_some() => Intent::Search,
             (false, "escape", Page::Exit) => Intent::Show(self.previous.clone()),
+            (false, "escape", Page::Editor) if self.editing_service() => Intent::CancelService,
             (false, "escape", Page::Editor) => return,
             (false, "escape", _) => Intent::Show(Page::Home),
             _ => return,
@@ -243,7 +272,7 @@ impl Workspace {
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |view, cx| {
-                if view.pending == Some("Closing") {
+                if view.pending == Some("Closing") || matches!(view.updates, Updates::Installing) {
                     return false;
                 }
                 if view.page == Page::Exit {
@@ -296,6 +325,9 @@ impl Workspace {
             problem: None,
             notice: String::new(),
             editor,
+            form: None,
+            candidate: None,
+            add_on_open: false,
             editing: PathBuf::new(),
             analysis: None,
             editor_subscription: None,
@@ -303,6 +335,7 @@ impl Workspace {
             console: Console::default(),
             split: cx.new(|_| ResizableState::default()),
             compact: false,
+            updates: Updates::Idle,
             focus,
             previous: Page::Home,
         }
@@ -362,7 +395,81 @@ impl Workspace {
         }
     }
 
+    fn editing_service(&self) -> bool {
+        self.form
+            .as_ref()
+            .is_some_and(|form| form.service.is_some())
+    }
+
+    fn edit_configuration(
+        &mut self,
+        intent: Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Error> {
+        use Intent::*;
+        match intent {
+            ToggleEditor => {
+                if let Some(form) = &self.form {
+                    let text = form.document.render(&form.name.read(cx).value(), None)?;
+                    self.editor.update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                        input.focus(window, cx);
+                    });
+                    self.form = None;
+                    self.analyze_editor(Duration::ZERO, cx);
+                } else {
+                    self.form = Some(ProjectForm::new(&self.editor.read(cx).value(), window, cx)?);
+                    self.analysis = None;
+                    self.focus.focus(window, cx);
+                }
+            }
+            AddService | EditService(_) => {
+                if let Some(form) = &mut self.form {
+                    let index = if let EditService(index) = intent {
+                        Some(index)
+                    } else {
+                        None
+                    };
+                    form.edit(index, window, cx)?;
+                }
+            }
+            ChangeField(action) => {
+                if let Some(fields) = self.form.as_mut().and_then(|form| form.service.as_mut()) {
+                    fields.change(action, window, cx);
+                }
+            }
+            CancelService => {
+                if let Some(form) = &mut self.form {
+                    form.service = None;
+                }
+                self.focus.focus(window, cx);
+            }
+            Validate | Save | ApplyService => {
+                let text = match &self.form {
+                    Some(form) => form.render(cx)?,
+                    None => self.editor.read(cx).value().to_string(),
+                };
+                if matches!(intent, Save) {
+                    self.submit(Request::Save(text), "Saving");
+                } else {
+                    if matches!(intent, ApplyService) {
+                        self.candidate = Some(text.clone());
+                    }
+                    self.submit(Request::Validate(text), "Validating");
+                    if self.pending.is_none() {
+                        self.candidate = None;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        self.candidate = None;
         self.analysis = None;
         self.editor_subscription = None;
         self.editor = cx.new(|cx| EditorState::new(window, cx));
@@ -404,14 +511,16 @@ impl Workspace {
     }
 
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut dirty = false;
+        let mut dirty = self.updates.refresh_progress() && self.page == Page::Settings;
         while let Ok(reply) = self.client.replies.try_recv() {
             dirty = true;
             self.pending = None;
             self.stop_all_total = None;
             match reply {
                 Err(error) => {
-                    if self.page == Page::Editor {
+                    self.candidate = None;
+                    self.add_on_open = false;
+                    if self.page == Page::Editor && self.form.is_none() {
                         self.analyze_editor(Duration::ZERO, cx);
                     }
                     self.error(error);
@@ -459,15 +568,34 @@ impl Workspace {
                     self.focus.focus(window, cx);
                 }
                 Ok(Response::Editor(path, text, issue)) => {
+                    self.form = None;
+                    let add = std::mem::take(&mut self.add_on_open);
+                    if issue.is_none() {
+                        match ProjectForm::new(&text, window, cx) {
+                            Ok(form) => self.form = Some(form),
+                            Err(error) => self.error(error),
+                        }
+                    }
                     self.editor = cx.new(|cx| {
                         EditorState::new(window, cx)
                             .language("toml")
                             .line_number(true)
                             .default_value(text)
                     });
-                    self.editor.update(cx, |input, cx| input.focus(window, cx));
                     self.editing = path;
                     self.page = Page::Editor;
+                    if let Some(form) = &mut self.form {
+                        if add {
+                            if let Err(error) = form.edit(None, window, cx) {
+                                self.error(error);
+                            }
+                        } else {
+                            self.focus.focus(window, cx);
+                        }
+                    } else {
+                        self.editor.update(cx, |input, cx| input.focus(window, cx));
+                        self.analyze_editor(Duration::ZERO, cx);
+                    }
                     self.editor_subscription = Some(cx.subscribe(
                         &self.editor,
                         |view, editor, event: &InputEvent, cx| {
@@ -479,12 +607,23 @@ impl Workspace {
                             }
                         },
                     ));
-                    self.analyze_editor(Duration::ZERO, cx);
                     if let Some(error) = issue {
                         self.error(error);
                     }
                 }
                 Ok(Response::Valid) => {
+                    if let Some(text) = self.candidate.take() {
+                        match ProjectForm::new(&text, window, cx) {
+                            Ok(form) => {
+                                self.form = Some(form);
+                                self.notice =
+                                    "Service updated in draft. Save to write changes.".into();
+                                self.focus.focus(window, cx);
+                            }
+                            Err(error) => self.error(error),
+                        }
+                        continue;
+                    }
                     self.analysis = None;
                     self.editor.update(cx, |input, cx| {
                         if let Some(set) = input.diagnostics_mut() {

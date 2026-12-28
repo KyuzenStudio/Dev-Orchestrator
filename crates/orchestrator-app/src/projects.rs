@@ -219,8 +219,8 @@ impl Draft {
 
     pub fn text(&self) -> String {
         self.original.clone().unwrap_or_else(|| {
-            let name=self.root.file_name().unwrap_or_default().to_string_lossy();
-            format!("version = 1\nname = {:?}\n\n[[services]]\nid = \"app\"\nname = \"Application\"\nprogram = \"\"\nargs = []\ncwd = \".\"\ndepends_on = []\n",name)
+            let name = self.root.file_name().unwrap_or_default().to_string_lossy();
+            crate::config::FormDocument::empty(&name)
         })
     }
 
@@ -243,7 +243,10 @@ mod tests {
     fn create_validate_save_and_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let mut draft = Draft::read(dir.path(), true).unwrap();
-        let text = draft.text().replace("program = \"\"", "program = 'app'");
+        let text = draft.text().replace(
+            "services = []",
+            "[[services]]\nid='app'\nname='Application'\nprogram='app'",
+        );
         let path = dir.path().join(FILE);
         assert!(draft.save(draft.text()).is_err());
         assert!(!path.exists());

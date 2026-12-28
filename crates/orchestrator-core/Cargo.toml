@@ -6,4 +6,5 @@ edition.workspace = true
 [dependencies]
 serde.workspace = true
 toml.workspace = true
+toml_edit = "=0.25.22"
 dunce.workspace = true

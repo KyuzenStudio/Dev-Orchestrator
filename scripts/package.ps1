@@ -10,7 +10,8 @@ try {
     if (!$version -or $exe.VersionInfo.ProductName -ne 'Dev Orchestrator') { throw 'Missing Windows resources.' }
     $archive = "target/Dev-Orchestrator-$version-windows-x64.zip"
     Compress-Archive -LiteralPath $exe.FullName, 'README.md' -DestinationPath $archive -Force
-    Get-FileHash -LiteralPath $archive -Algorithm SHA256 | Format-List
+    Write-Output "Publish both files as GitHub Release assets for tag v$version."
+    Get-FileHash -LiteralPath $archive, $exe.FullName -Algorithm SHA256 | Format-List
 } finally {
     Pop-Location
 }

@@ -19,7 +19,29 @@ cargo build --locked --release -p dev-orchestrator
 
 The executable is `target/release/dev-orchestrator.exe`. The build embeds `apps/desktop/assets/icon.ico` and version resources. The scripts use PowerShell for packaging and verification only. The smoke check uses a new temporary directory, isolated LOCALAPPDATA and a system-only PATH; it does not remove installed system runtimes. For clean-install acceptance, repeat on a separate Windows system without developer tooling, verify the runtime prerequisites, then exercise project creation, trust, start, logs, stop and shutdown using disposable services.
 
+### GitHub Actions
+
+Run **Actions → Build Windows → Run workflow** or push to `main`. Download the **Dev-Orchestrator-windows-x64** artifact from the run. It contains the portable ZIP and the standalone updater EXE. The Windows job checks formatting, lints, tests and packages the app. Run the GUI smoke check locally on the extracted ZIP.
+
+Pushing a matching version tag (for example `v0.2.0`) also prepares a **draft** in GitHub Releases. Review and publish it manually. If you set the Actions repository variable `DEV_ORCHESTRATOR_RELEASE_REPO` to another `owner/repository`, the build targets that updater feed and skips the draft. Upload both files to that repository manually.
+
+## Update the portable app
+
+Install the first updater-enabled ZIP manually. In **Settings → App updates**, click **Check for updates**, then **Download update**. You can keep working during the download. Stop all services before clicking **Install update**. Close and reopen the app normally to run the new version. Updates do not touch projects, settings or runtimes. No automatic checks, background launches or administrator prompts. Debug builds only check for updates.
+
+Keep the name `dev-orchestrator.exe` and use a writable folder. The previous version stays beside the app as `dev-orchestrator-<version>.backup.exe`. To roll back, close all instances, move the new executable out of the folder, then rename the backup to `dev-orchestrator.exe`. Remove old backups yourself after verifying the update.
+
+### Publish updates
+
+1. Use a public GitHub Releases repository you control. The default is `KyuzenStudio/Dev-Orchestrator`. For private source, create a separate public binary repository and set `$env:DEV_ORCHESTRATOR_RELEASE_REPO = 'owner/public-releases'` **before building the first distributable and every subsequent build**. The app does not use GitHub tokens. A private or unpublished release may return 404.
+2. Increase the workspace version in `Cargo.toml`, refresh `Cargo.lock` with `cargo check --workspace`, run the tests, package and smoke check. Upload **both** the portable ZIP and the raw `target/release/dev-orchestrator.exe` without renaming it. Publish as the latest stable release with a matching tag such as `v0.2.1`. A Git push alone is not a release.
+3. Check from an older portable build. The updater requires a SHA-256 digest in the GitHub asset metadata and an x64 executable up to 96 MiB. The digest checks integrity, not publisher identity: protect the publishing account and repository. The executable is unsigned.
+
 ## Open a project
+
+**Using the form:** Choose **New configuration**, select a folder, and confirm the project name. Click **Add Service** and fill in the required fields. For example, enter **Frontend** as the name, **web** as the ID, **bun** as the program, and **fe** as the working directory. Click **Add argument** twice and enter **run** and **dev** separately. Click **Add to draft**, repeat for other services, then **Save**. Nothing starts automatically.
+
+For an existing project, stop services before using **Configure** or **Add Service**. Editing a service ID also updates its dependents. Use **Edit TOML** for advanced edits or multiline values; **Use form** returns to the form. Environment values are masked in the form, not encrypted in the file.
 
 On the welcome screen, press **Ctrl+O** to open a folder, **Ctrl+N** to create a configuration, or **Ctrl+,** for Settings. Click a recent project or use **Ctrl+1** through **Ctrl+9** in list order. Hover for the folder path or right-click to remove an entry. After opening a project, **Ctrl+O** opens the sidebar's Add project dialog. Hover over a service name for the full executable and working directory. Open **Settings** with **Ctrl+,** to switch to compact rows.
 

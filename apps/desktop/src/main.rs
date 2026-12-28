@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod console;
+mod form;
 #[cfg(test)]
 mod tests;
+mod updates;
 mod views;
 
 use app::Workspace;

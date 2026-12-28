@@ -1,7 +1,9 @@
 mod diagnostics;
+mod form;
 use crate::error::{Error, Result};
 use diagnostics::Issue;
 pub use diagnostics::{Diagnostic, analyze};
+pub use form::FormDocument;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -76,7 +78,7 @@ struct Config {
     services: Vec<Service>,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub id: String,

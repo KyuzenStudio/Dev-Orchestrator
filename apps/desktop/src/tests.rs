@@ -443,6 +443,273 @@ fn welcome_opens_recent_projects_without_starting_services(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn project_form_creates_edits_and_saves_without_raw_toml(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE);
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        window.click("New configuration", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![directory.path().into()]));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert!(window.find("Add Service").visible());
+        let set =
+            |field: crate::form::Field, value: &'static str, window: &mut Window, cx: &mut App| {
+                field.update(cx, |state, cx| state.set_value(value, window, cx));
+            };
+        let name = view.read(cx).form.as_ref().unwrap().name.clone();
+        set(name.clone(), "", window, cx);
+        window.click("Save", cx);
+        assert_eq!(
+            view.read(cx).problem.as_deref(),
+            Some("Project name is required.")
+        );
+        set(name, "My project", window, cx);
+        window.click("Add Service", cx);
+        assert!(window.find("Add argument").visible());
+        window.click("Add to draft", cx);
+        assert_eq!(
+            view.read(cx).problem.as_deref(),
+            Some("Service name is required.")
+        );
+        let fields = |cx: &App| {
+            let input = view
+                .read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .service
+                .as_ref()
+                .unwrap();
+            (input.name.clone(), input.id.clone(), input.program.clone())
+        };
+        let (name, id, program) = fields(cx);
+        set(name, "API", window, cx);
+        set(id, "api", window, cx);
+        window.click("Add to draft", cx);
+        assert_eq!(
+            view.read(cx).problem.as_deref(),
+            Some("Program is required.")
+        );
+        set(program, "unused", window, cx);
+        window.click("Add argument", cx);
+        let arg = view
+            .read(cx)
+            .form
+            .as_ref()
+            .unwrap()
+            .service
+            .as_ref()
+            .unwrap()
+            .args[0]
+            .clone();
+        set(arg, "path with spaces", window, cx);
+        let cwd = view
+            .read(cx)
+            .form
+            .as_ref()
+            .unwrap()
+            .service
+            .as_ref()
+            .unwrap()
+            .directory
+            .clone();
+        set(cwd.clone(), "missing-folder", window, cx);
+        window.click("Add to draft", cx);
+        settle(&view, window, cx);
+        assert!(
+            view.read(cx)
+                .problem
+                .as_ref()
+                .unwrap()
+                .contains("missing or inaccessible")
+        );
+        assert!(!path.exists());
+        set(cwd, ".", window, cx);
+        window.click("Add to draft", cx);
+        settle(&view, window, cx);
+        assert!(!path.exists());
+        window.click("Add Service", cx);
+        let (name, id, program) = fields(cx);
+        set(name, "Web", window, cx);
+        set(id.clone(), "api", window, cx);
+        set(program, "unused", window, cx);
+        window.click("Add to draft", cx);
+        assert!(
+            view.read(cx)
+                .problem
+                .as_ref()
+                .unwrap()
+                .contains("already in use")
+        );
+        set(id, "web", window, cx);
+        window.click(("dependency", 0usize), cx);
+        window.click("Add to draft", cx);
+        settle(&view, window, cx);
+        window.click(("edit-service", 0usize), cx);
+        let (name, _, _) = fields(cx);
+        set(name, "Updated API", window, cx);
+        window.click("Apply changes", cx);
+        settle(&view, window, cx);
+        assert!(!path.exists());
+        window.click("Save", cx);
+        settle(&view, window, cx);
+        let workspace = view.read(cx);
+        assert_eq!(workspace.page, Page::Review(None));
+        assert!(!workspace.active() && !workspace.trusted);
+        let project = orchestrator_core::config::Project::load(&path).unwrap();
+        assert_eq!(project.name, "My project");
+        assert_eq!(project.services.len(), 2);
+        assert_eq!(project.services[0].name, "Updated API");
+        assert_eq!(project.services[0].args, ["path with spaces"]);
+        assert_eq!(project.services[1].depends_on, ["api"]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dashboard_add_service_cancel_and_raw_editor_share_an_unsaved_draft(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join(FILE);
+    let original =
+        "version=1\nname='Old'\n[[services]]\nid='app'\nname='App'\nprogram='unused' # keep\n";
+    std::fs::write(&file, original).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Add Service", cx);
+        settle(&view, window, cx);
+        window.click("Add variable", cx);
+        let fields = view
+            .read(cx)
+            .form
+            .as_ref()
+            .unwrap()
+            .service
+            .as_ref()
+            .unwrap();
+        assert!(fields.env[0].1.read(cx).presentation().is_masked());
+        window.click("Cancel", cx);
+        let form = view.read(cx).form.as_ref().unwrap();
+        assert_eq!(form.document.services.len(), 1);
+        form.name
+            .clone()
+            .update(cx, |input, cx| input.set_value("Draft", window, cx));
+        window.click("Edit TOML", cx);
+        let editor = view.read(cx).editor.clone();
+        let text = editor.read(cx).value();
+        assert!(text.contains("Draft") && text.contains("# keep"));
+        editor.update(cx, |input, cx| {
+            input.set_value(text.replace("Draft", "From TOML"), window, cx)
+        });
+        window.click("Use form", cx);
+        assert_eq!(
+            view.read(cx)
+                .form
+                .as_ref()
+                .unwrap()
+                .name
+                .read(cx)
+                .value()
+                .as_str(),
+            "From TOML"
+        );
+        window.click("Discard & close", cx);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn updates_are_manual_and_downloads_do_not_lock_navigation(cx: &mut TestAppContext) {
+    use crate::updates::Updates;
+    use std::sync::{Arc, atomic::AtomicU8};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        window.click("Settings", cx);
+        assert!(matches!(view.read(cx).updates, Updates::Idle));
+        assert!(window.find("Check for updates").visible());
+        assert!(window.find("releases").visible());
+        assert!(window.try_find("Install update").is_none());
+        view.update(cx, |view, cx| {
+            view.updates = Updates::Downloading {
+                progress: Arc::new(AtomicU8::new(42)),
+                shown: 0,
+            };
+            view.handle(Intent::CheckUpdates, window, cx);
+            view.handle(Intent::InstallUpdate, window, cx);
+        });
+        settle(&view, window, cx);
+        assert!(matches!(
+            view.read(cx).updates,
+            Updates::Downloading { shown: 42, .. }
+        ));
+        assert!(window.try_find("Check for updates").is_none());
+        window.click("Back", cx);
+        assert_eq!(view.read(cx).page, Page::Home);
+        view.update(cx, |view, cx| {
+            view.updates = Updates::Failed("Connection failed.");
+            view.handle(Intent::CheckUpdates, window, cx);
+        });
+        window.click("Settings", cx);
+        assert!(matches!(view.read(cx).updates, Updates::Failed(_)));
+        assert!(window.find("Check for updates").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_fills_the_content_pane_without_covering_navigation(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(FILE),
+        "version=1\nname='Demo'\n[[services]]\nid='app'\nname='App'\nprogram='unused'",
+    )
+    .unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1600., 900.);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        window.click("Settings", cx);
+        let welcome_back = window.find("Back").bounds();
+        assert!(welcome_back.right() > px(1560.) && welcome_back.top() < px(40.));
+        window.click("Back", cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        let sidebar = window.find("Settings").bounds();
+        let dashboard_action = window.find("Stop all").bounds();
+        window.click("Settings", cx);
+        assert_eq!(window.find("Settings").bounds(), sidebar);
+        assert!(window.find("Add project").visible());
+        let back = window.find("Back").bounds();
+        let density = window.find("Compact rows").bounds();
+        assert_eq!(back.right(), dashboard_action.right());
+        assert_eq!(density.right(), back.right());
+        assert!(back.top() < px(40.) && density.top() < px(180.));
+        assert!(density.left() > sidebar.right());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert!(window.find("Start all").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn dashboard_keeps_four_services_above_output_at_minimum_size(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let mut config = String::from("version=1\nname='Demo'\n");

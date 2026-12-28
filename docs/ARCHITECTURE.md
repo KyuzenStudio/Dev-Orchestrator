@@ -11,6 +11,10 @@ One Windows x64 process hosts a GPUI Kit window and in-process Rust workers. `Ca
 
 ## Flow and backpressure
 
+App updates are independent of project configuration and service supervision. Only manual requests run on the GPUI background executor. The app crate uses reqwest for timed HTTPS requests, serde_json for bounded release metadata and semver for stable tag comparison. The repository is fixed at build time. No URL from project files or the release JSON is opened. Downloads are capped at 96 MiB in memory and checked against GitHub’s size and SHA-256 plus a Windows x64 header. Progress uses a single atomic percentage rather than the lifecycle queue.
+
+Only explicit installation writes a same-directory temporary file and syncs it. The app reserves a versioned backup name, renames the running executable and publishes the new one without overwriting another file. These two moves are not a transaction. A failed publication attempts to restore the old file by hard link. After a crash between moves or failed recovery, restore the retained backup manually. No helper process or automatic restart is used.
+
 The order of entries in the local projects.toml registry is the display order. Legacy entries default to unpinned and retain their saved relative order. The worker handles pin and move requests by project root, publishes the new list only after a successful write, and does not change the active session. Pinned entries precede all unpinned entries.
 
 Live editor analysis runs on the GPUI background executor outside the lifecycle queue. It uses the same core validator as Save, mapping issues to UTF-8 source spans in the unsaved TOML snapshot. A new edit replaces the pending task. The UI applies results only to the same editor and unchanged text. Analysis never writes the draft, changes trust or launches services.
