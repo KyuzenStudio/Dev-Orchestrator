@@ -1,0 +1,15 @@
+[package]
+name = "orchestrator-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+orchestrator-core.workspace = true
+orchestrator-platform.workspace = true
+aho-corasick = "=1.1.5"
+regex = "=1.13.2"
+serde.workspace = true
+sha2 = "=0.11.3"
+toml.workspace = true
+dunce.workspace = true
+tempfile = "=3.27.0"

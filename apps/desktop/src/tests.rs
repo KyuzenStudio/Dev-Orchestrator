@@ -1,0 +1,817 @@
+use crate::{
+    app::{Intent, Page, Workspace},
+    console::{BLUE, Console, ERROR, SUCCESS, WARNING},
+};
+use gpui_kit::Focusable;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Entity, TestAppContext, Window, base::Root, px, size,
+    test::TestWindowExt,
+};
+use orchestrator_app::{Client, Output, logs::Line};
+use orchestrator_core::{Status, Stream, config::FILE};
+use std::{io::Read, time::Duration};
+
+#[test]
+fn helper() {
+    if std::env::var("ORCHESTRATOR_UI_TEST").as_deref() == Ok("exit") {
+        std::process::exit(27);
+    }
+    if std::env::var_os("ORCHESTRATOR_UI_TEST").is_some() {
+        println!("Listening on: https://127.0.0.1:7210");
+        eprintln!("sshcon: CONNECTED: ready");
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+}
+
+#[test]
+fn service_output_is_not_rewritten_as_a_system_warning() {
+    let mut console = Console::default();
+    let text = "ConfigValidation: example from the service";
+    let lines = [
+        (Stream::Stdout, text),
+        (Stream::Stderr, text),
+        (
+            Stream::System,
+            "Stopped unexpectedly. Check the service output before restarting.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (stream, message))| Line {
+        seq: index as u64 + 1,
+        timestamp: 0,
+        service: "test".into(),
+        stream,
+        text: message.into(),
+    })
+    .collect();
+    console.append(Output {
+        session: 1,
+        dropped: 0,
+        lines,
+    });
+    let rows = console.visible("");
+    assert_eq!(rows[0].line.text, text);
+    assert_eq!(rows[1].line.text, text);
+    assert_eq!(rows[2].color(), ERROR);
+}
+
+#[test]
+fn log_color_filter_selection_and_clear() {
+    let mut console = Console::default();
+    let lines = [
+        "sshcon: CONNECTING: auth",
+        "sshcon: CONNECTED: ready",
+        "sshcon: RECONNECTING: connection refused",
+        "[21:26:33] [ERROR] invalid",
+        "\x1b[32m✓ Ready\x1b[0m",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, text)| Line {
+        seq: index as u64 + 1,
+        timestamp: 0,
+        service: "tunnel".into(),
+        stream: Stream::Stderr,
+        text: text.to_string(),
+    })
+    .collect();
+    console.append(Output {
+        session: 1,
+        dropped: 0,
+        lines,
+    });
+    assert_eq!(
+        console
+            .visible("")
+            .iter()
+            .map(|row| row.color())
+            .collect::<Vec<_>>(),
+        [BLUE, SUCCESS, WARNING, ERROR, SUCCESS]
+    );
+    assert_eq!(console.visible("ready").len(), 2);
+    console.selected.insert(2);
+    assert_eq!(console.copy("").lines().count(), 1);
+    console.stream = Some(Stream::System);
+    assert!(console.visible("").is_empty());
+    console.clear();
+    console.stream = None;
+    assert!(console.visible("").is_empty());
+}
+
+fn mount(
+    cx: &mut TestAppContext,
+    directory: &std::path::Path,
+) -> (AnyWindowHandle, Entity<Workspace>) {
+    mount_at(cx, directory, 1240., 810.)
+}
+
+fn mount_at(
+    cx: &mut TestAppContext,
+    directory: &std::path::Path,
+    width: f32,
+    height: f32,
+) -> (AnyWindowHandle, Entity<Workspace>) {
+    cx.update(gpui_kit::init);
+    let mut content = None;
+    let window = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let view =
+            cx.new(|cx| Workspace::new(Client::connect(directory.join("catalog")), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (window.into(), content.unwrap())
+}
+
+fn settle(view: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    for _ in 0..500 {
+        let idle = view.update(cx, |view, cx| {
+            view.poll(window, cx);
+            view.pending.is_none()
+        });
+        if idle {
+            window.draw(cx).clear(cx);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("Worker operation timed out");
+}
+
+#[gpui_kit::test]
+fn editor_analyzes_unsaved_changes_and_jumps_to_the_error(cx: &mut TestAppContext) {
+    use gpui_kit::base::input::{DiagnosticSeverity, Position};
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join(FILE);
+    let config =
+        "version = 1\nname = 'Demo'\n\n[[services]]\nid = 'app'\nname = 'App'\nprogram = \"\"\n";
+    std::fs::write(&file, config).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        let editor = view.read(cx).editor.clone();
+        let entry = editor
+            .read(cx)
+            .diagnostics()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(entry.severity, DiagnosticSeverity::Error);
+        assert_eq!(&config[entry.range.clone()], "program = \"\"");
+        assert!(entry.message.contains("The program field is empty"));
+        assert_eq!(
+            window.find("config-errors").label(),
+            Some("1 error · Line 7")
+        );
+        window.click("config-errors", cx);
+        assert_eq!(editor.read(cx).cursor_position(), Position::new(6, 0));
+        editor.update(cx, |input, cx| {
+            input.set_cursor_position(Position::new(6, 11), window, cx)
+        });
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "b u n");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).problem.is_none());
+        let input = view.read(cx).editor.read(cx);
+        assert!(input.value().contains("program = \"bun\""));
+        assert!(input.diagnostics().unwrap().is_empty());
+        assert!(window.try_find("config-errors").is_none());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "backspace backspace backspace");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).problem.is_none());
+        assert!(window.find("config-errors").visible());
+        window.click("Discard & close", cx);
+    })
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), config);
+}
+
+#[gpui_kit::test]
+fn explicit_validation_refreshes_filesystem_diagnostics(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = "version=1\nname='Demo'\n[[services]]\nid='app'\nname='App'\nprogram='demo'\ncwd='new-folder'";
+    std::fs::write(directory.path().join(FILE), config).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    std::fs::create_dir(directory.path().join("new-folder")).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            window.find("config-errors").label(),
+            Some("1 error · Line 7")
+        );
+        window.click("Validate", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).notice, "Valid configuration");
+        assert!(window.try_find("config-errors").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn native_navigation_and_validation(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert!(window.find("Open folder").visible());
+        assert_eq!(window.find("Settings").label(), Some("Settings"));
+        assert!(window.try_find("Add project").is_none());
+        assert!(window.find("New configuration").visible());
+        assert!(window.try_find(("open-recent", 0usize)).is_none());
+        window.click("Settings", cx);
+        assert_eq!(view.read(cx).page, Page::Settings);
+        window.click("Back", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "ctrl-,");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).page, Page::Settings);
+        window.click("Back", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "ctrl-n");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    std::fs::write(directory.path().join(FILE), "version = ?").unwrap();
+    cx.simulate_keystrokes(handle, "ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![directory.path().into()]));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).page, Page::Editor);
+        assert!(
+            view.read(cx)
+                .problem
+                .as_ref()
+                .unwrap()
+                .starts_with("Line 1:")
+        );
+        assert!(
+            view.read(cx)
+                .editor
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        window.click("Validate", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).problem.is_some());
+        view.update(cx, |view, cx| view.editor.update(cx, |input, cx| input.set_value(
+            "version=1\nname='Demo'\n[[services]]\nid='app'\nname='App'\nprogram=''", window, cx
+        )));
+        window.draw(cx).clear(cx);
+        for action in ["Validate", "Save"] {
+            window.click(action, cx);
+            settle(&view, window, cx);
+            let message = view.read(cx).problem.as_deref().unwrap();
+            assert!(message.starts_with("Service 'app': The program field is empty"));
+            assert!(message.contains("program = \"dotnet\""));
+            assert_eq!(view.read(cx).page, Page::Editor);
+        }
+        view.update(cx,|view,cx|view.editor.update(cx,|input,cx|input.set_value("version=1\nname='Updated'\n[[services]]\nid='test'\nname='Test'\nprogram='unused'",window,cx)));
+        window.draw(cx).clear(cx);
+        window.click("Save",cx);
+        settle(&view,window,cx);
+        assert_eq!(view.read(cx).page,Page::Review(None));
+        window.click("Trust only", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).page,Page::Home);
+        assert_eq!(view.read(cx).dashboard.as_ref().unwrap().project.name,"Updated");
+        assert!(view.read(cx).trusted && !view.read(cx).active());
+        assert!(std::fs::read_to_string(directory.path().join(FILE)).unwrap().contains("Updated"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_drag_and_pin_keep_the_active_project(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    let order = |cx: &App| {
+        view.read(cx)
+            .projects
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        for name in ["First", "Second", "Third"] {
+            let folder = directory.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(
+                folder.join(FILE),
+                format!(
+                    "version=1\nname='{name}'\n[[services]]\nid='app'\nname='App'\nprogram='unused'"
+                ),
+            )
+            .unwrap();
+            view.update(cx, |view, cx| view.handle(Intent::Open(folder), window, cx));
+            settle(&view, window, cx);
+        }
+        window.click(("open-project", 2usize), cx);
+        settle(&view, window, cx);
+        assert_eq!(order(cx), ["Third", "Second", "First"]);
+        let drag = |window: &mut Window, from: usize, to: usize, cx: &mut App| {
+            let mut label = |index: usize| {
+                let menu = window
+                    .within(("project", index))
+                    .find("project-menu")
+                    .bounds();
+                menu.center() - gpui_kit::point(px(84.), px(0.))
+            };
+            let start = label(from);
+            let end = label(to);
+            window.drag(start, end, cx);
+            settle(&view, window, cx);
+        };
+        drag(window, 2, 0, cx);
+        assert_eq!(order(cx), ["First", "Third", "Second"]);
+        drag(window, 1, 2, cx);
+        assert_eq!(order(cx), ["First", "Second", "Third"]);
+        assert_eq!(
+            view.read(cx).dashboard.as_ref().unwrap().project.name,
+            "First"
+        );
+        window.within(("project", 2usize)).click("project-menu", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "down down enter");
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert_eq!(order(cx), ["Third", "First", "Second"]);
+        assert!(view.read(cx).projects[0].pinned);
+        assert_eq!(
+            view.read(cx).dashboard.as_ref().unwrap().project.name,
+            "First"
+        );
+        window.click(("open-project", 2usize), cx);
+        settle(&view, window, cx);
+        assert_eq!(order(cx), ["Third", "First", "Second"]);
+        assert_eq!(
+            view.read(cx).dashboard.as_ref().unwrap().project.name,
+            "Second"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn welcome_opens_recent_projects_without_starting_services(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = directory.path().join("catalog");
+    std::fs::create_dir(&catalog).unwrap();
+    let mut entries = String::new();
+    for index in 1..=10 {
+        let folder = directory.path().join(format!("Workspace {index}"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(FILE), format!("version=1\nname='Demo {index}'\n[[services]]\nid='app'\nname='App'\nprogram='unused'")).unwrap();
+        entries.push_str(&format!(
+            "[[projects]]\nname='Demo {index}'\nroot='{}'\n",
+            folder.display()
+        ));
+    }
+    for expected in [1, 9] {
+        std::fs::write(catalog.join("projects.toml"), &entries).unwrap();
+        let (handle, view) = mount(cx, directory.path());
+        cx.update_window(handle, |_, window, cx| {
+            settle(&view, window, cx);
+            let first = window.find(("open-recent", 0usize));
+            assert_eq!(view.read(cx).projects[8].name, "Demo 9");
+            assert_eq!(first.label(), Some("Open Demo 1"));
+            assert!(first.visible());
+            assert_eq!(
+                first.bounds().size.width,
+                window.find("Open folder").bounds().size.width
+            );
+            if expected == 1 {
+                window.click(("open-recent", 0usize), cx);
+            }
+        })
+        .unwrap();
+        if expected == 9 {
+            cx.simulate_keystrokes(handle, "ctrl-9");
+        }
+        cx.update_window(handle, |_, window, cx| {
+            settle(&view, window, cx);
+            let workspace = view.read(cx);
+            assert_eq!(
+                workspace.dashboard.as_ref().unwrap().project.name,
+                format!("Demo {expected}")
+            );
+            assert!(!workspace.active() && !workspace.trusted);
+            assert!(window.find("Add project").visible());
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "ctrl-o");
+        cx.update_window(handle, |_, _, cx| assert_eq!(view.read(cx).page, Page::Add))
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn dashboard_keeps_four_services_above_output_at_minimum_size(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = String::from("version=1\nname='Demo'\n");
+    for index in 0..4 {
+        config.push_str(&format!("[[services]]\nid='web-{index}'\nname='Service with a long display name {index}'\nprogram='unused'\ndescription='Long description'\nendpoint='localhost:310{index}'\n"));
+        if index > 0 {
+            config.push_str("depends_on=['web-0']\n");
+        }
+    }
+    std::fs::write(directory.path().join(FILE), config).unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    let row_distance = |window: &mut Window| {
+        let mut center = |index: usize| {
+            window
+                .within(("service", index))
+                .find("Start")
+                .bounds()
+                .center()
+                .y
+        };
+        center(1) - center(0)
+    };
+    let mut normal_height = px(0.);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        let divider = window
+            .find(("resizable-handle", 0usize))
+            .bounds()
+            .center()
+            .y;
+        normal_height = row_distance(window);
+        let last = window.within(("service", 3usize)).find("Start").bounds();
+        assert!(
+            last.center().y + normal_height * 0.5 <= divider,
+            "{last:?}, height {normal_height:?}, divider {divider:?}"
+        );
+        for id in ["open-address", "Copy address", "Start"] {
+            let buttons = window.find_all(id);
+            assert_eq!(buttons.len(), 4);
+            for button in &buttons {
+                assert!(button.visible());
+                let bounds = button.bounds();
+                assert!(bounds.origin.x + bounds.size.width <= px(1020.));
+                assert_eq!(bounds.origin.x, buttons[0].bounds().origin.x);
+            }
+        }
+        assert_eq!(window.find("Copy").disabled(), Some(true));
+        assert!(window.find("Clear").visible());
+        assert_eq!(window.find("services-filter").label(), Some("All services"));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "ctrl-,");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).page, Page::Settings);
+        window.click("Compact rows", cx);
+        window.click("Back", cx);
+        assert!(row_distance(window) < normal_height);
+        assert_eq!(window.find_all("Copy address").len(), 4);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dashboard_resize_and_compact_actions(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(FILE),
+        "version=1\nname='Demo'\n[[services]]\nid='app'\nname='App'\nprogram='unused'",
+    )
+    .unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        let divider = |window: &Window| window.find(("resizable-handle", 0usize)).bounds().center();
+        let initial = divider(window);
+        let shift = gpui_kit::point(px(0.), px(96.));
+        window.drag(initial, initial - shift, cx);
+        assert!(divider(window).y < initial.y - px(70.));
+        window.drag(divider(window), initial + shift, cx);
+        assert!(divider(window).y > initial.y + px(70.));
+        assert!(window.find("Pause").visible());
+        for (id, label) in [
+            ("Start", "Start App"),
+            ("Configure", "Edit project configuration"),
+            ("Reload", "Reload project"),
+            ("Pause", "Pause log display"),
+            ("Copy", "Copy filtered logs"),
+        ] {
+            let button = window.find(id);
+            assert!(button.visible(), "{id}");
+            assert_eq!(button.label(), Some(label));
+            assert!(button.bounds().size.width < window.find("Start all").bounds().size.width);
+        }
+        for hidden in ["Stop", "Restart", "Logs"] {
+            assert!(window.try_find(hidden).is_none(), "{hidden}");
+        }
+        window.click("Pause", cx);
+        assert_eq!(window.find("Resume").label(), Some("Resume log display"));
+        window.click("Resume", cx);
+        assert!(!view.read(cx).console.paused);
+        assert!(window.find_all("Config").is_empty());
+        window.click("Configure", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).page, Page::Editor);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn configured_addresses_are_available_without_starting(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(FILE), "version=1\nname='Demo'\n[[services]]\nid='web'\nname='Web'\nprogram='unused'\nendpoint='localhost:3100'\n[[services]]\nid='redis'\nname='Redis'\nprogram='unused'\nendpoint='tcp://127.0.0.1:6379'").unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        assert!(!view.read(cx).active());
+        assert_eq!(window.find_all("open-address").len(), 1);
+        assert_eq!(window.find_all("Copy address").len(), 2);
+        window.click("open-address", cx);
+        window.within(("service", 1usize)).click("Copy address", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("127.0.0.1:6379")
+        );
+    })
+    .unwrap();
+    assert_eq!(cx.opened_url().as_deref(), Some("http://localhost:3100"));
+}
+
+#[gpui_kit::test]
+fn review_preserves_only_the_selected_launch_and_its_dependencies(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let helper = std::env::current_exe().unwrap();
+    let mut config = String::from("version=1\nname='Demo'\n");
+    for (id, dependencies) in [("db", "[]"), ("web", "['db']"), ("other", "[]")] {
+        config.push_str(&format!(
+            "[[services]]\nid='{id}'\nname='{id}'\nprogram='{}'\nargs=['--exact','tests::helper','--nocapture']\ndepends_on={dependencies}\n[services.env]\nORCHESTRATOR_UI_TEST='yes'\n",
+            helper.display()
+        ));
+    }
+    std::fs::write(directory.path().join(FILE), config).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Start all", cx);
+        window.click("Back", cx);
+        assert!(!view.read(cx).trusted && !view.read(cx).active());
+        window.within(("service", 1usize)).click("Start", cx);
+        assert!(window.try_find("Trust & start all").is_none());
+        window.click("Trust & start service", cx);
+        settle(&view, window, cx);
+        let workspace = view.read(cx);
+        assert_eq!(workspace.page, Page::Home);
+        assert_eq!(workspace.states[0].status, Status::Running);
+        assert_eq!(workspace.states[1].status, Status::Running);
+        assert_eq!(workspace.states[2].status, Status::Stopped);
+        window.within(("service", 2usize)).click("Start", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).states[2].status, Status::Running);
+        window.click("Stop all", cx);
+        window.click("Stop all", cx);
+        assert_eq!(
+            view.read(cx).stop_progress().as_deref(),
+            Some("Stopping services · 3 of 3 remaining")
+        );
+        assert!(window.find_all("Stop").is_empty());
+        assert!(window.find_all("Restart").is_empty());
+        settle(&view, window, cx);
+        assert!(!view.read(cx).active());
+        assert!(view.read(cx).stop_progress().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn review_rejects_edits_before_approval_without_replaying_start(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join(FILE);
+    let config = "version=1\nname='Demo'\n[[services]]\nid='app'\nname='App'\nprogram='unused'";
+    std::fs::write(&file, config).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Start all", cx);
+        std::fs::write(&file, format!("{config}\nargs=['changed']")).unwrap();
+        window.click("Trust & start all", cx);
+        settle(&view, window, cx);
+        assert!(
+            view.read(cx)
+                .problem
+                .as_ref()
+                .unwrap()
+                .contains("Configuration changed")
+        );
+        assert!(!view.read(cx).trusted);
+        window.click("Back", cx);
+        window.click("Reload", cx);
+        settle(&view, window, cx);
+        window.click("Review & trust", cx);
+        window.click("Trust only", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).trusted);
+        assert_eq!(view.read(cx).states[0].status, Status::Stopped);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dashboard_trust_control_and_logs(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    let helper = std::env::current_exe().unwrap();
+    std::fs::write(directory.path().join(FILE),format!("version=1\nname='UI test'\n[[services]]\nid='app'\nname='Test service'\nprogram='{}'\nargs=['--exact','tests::helper','--nocapture']\n[services.env]\nORCHESTRATOR_UI_TEST='yes'",helper.display())).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Start all", cx);
+        assert!(matches!(view.read(cx).page, Page::Review(Some(_))));
+        window.click("Trust & start all", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).trusted);
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert_eq!(view.read(cx).states[0].status, Status::Running);
+        assert!(window.try_find("Start").is_none());
+        for (id, label) in [
+            ("Stop", "Stop Test service"),
+            ("Restart", "Restart Test service"),
+            ("Logs", "Show logs for Test service"),
+        ] {
+            let button = window.find(id);
+            assert!(button.visible());
+            assert_eq!(button.label(), Some(label));
+        }
+        window.click("Logs", cx);
+        assert_eq!(view.read(cx).console.service.as_deref(), Some("app"));
+        for _ in 0..100 {
+            if !view.read(cx).console.visible("CONNECTED").is_empty()
+                && !view.read(cx).console.visible("Listening").is_empty()
+                && view.read(cx).states[0].endpoint.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            view.update(cx, |view, cx| view.poll(window, cx));
+        }
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx)
+                .console
+                .copy("")
+                .contains("Stderr sshcon: CONNECTED")
+        );
+        assert!(view.read(cx).console.copy("").contains("Stdout Listening"));
+        window.click("Copy", cx);
+        assert!(
+            cx.read_from_clipboard()
+                .unwrap()
+                .text()
+                .unwrap()
+                .contains("Stdout Listening")
+        );
+        window.click("Clear", cx);
+        assert_eq!(window.find("Copy").disabled(), Some(true));
+        window.click("Copy address", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("127.0.0.1:7210")
+        );
+        window.click("open-address", cx);
+        window.click("Pause", cx);
+        window.click("Restart", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).active());
+        for _ in 0..100 {
+            if view.read(cx).states[0].endpoint.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            view.update(cx, |view, cx| view.poll(window, cx));
+        }
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).console.paused);
+        assert!(window.find("open-address").visible());
+        window.click("Stop all", cx);
+        assert_eq!(view.read(cx).page, Page::Stop);
+        window.click("Back", cx);
+        assert!(view.read(cx).pending.is_none());
+        assert!(view.read(cx).active());
+        window.click("Stop all", cx);
+        window.click("Stop all", cx);
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert_eq!(view.read(cx).pending, Some("Stopping all services"));
+        assert!(window.try_find("Back").is_none());
+        assert_eq!(window.find("Stop all").disabled(), Some(true));
+        assert_eq!(window.find("Start all").disabled(), Some(true));
+        window.click("Resume", cx);
+        assert!(!view.read(cx).console.paused);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert_eq!(view.read(cx).states[0].status, Status::Stopped);
+        assert!(window.find("Start").visible());
+        for hidden in ["Stop", "Restart", "Logs"] {
+            assert!(window.try_find(hidden).is_none(), "{hidden}");
+        }
+        assert!(window.try_find("open-address").is_none());
+        window.click("Reload", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).trusted && !view.read(cx).active());
+        assert!(window.find("Inspect commands").visible());
+        let path = directory.path().join(FILE);
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("'yes'", "'exit'"),
+        )
+        .unwrap();
+        window.click("Reload", cx);
+        settle(&view, window, cx);
+        assert!(!view.read(cx).trusted);
+        assert!(view.read(cx).console.visible("").is_empty());
+        window.click("Start", cx);
+        window.click("Trust & start service", cx);
+        settle(&view, window, cx);
+        for _ in 0..150 {
+            if !view.read(cx).active() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            view.update(cx, |view, cx| view.poll(window, cx));
+        }
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).states[0].status, Status::Failed);
+        assert_eq!(view.read(cx).states[0].exit_code, Some(27));
+        assert!(window.find("Start").visible());
+        for hidden in ["Stop", "Restart", "Logs"] {
+            assert!(window.try_find(hidden).is_none(), "{hidden}");
+        }
+        assert!(
+            view.read(cx)
+                .problem
+                .as_ref()
+                .unwrap()
+                .starts_with("Service 'app': Stopped unexpectedly.")
+        );
+    })
+    .unwrap();
+    assert_eq!(cx.opened_url().as_deref(), Some("https://127.0.0.1:7210"));
+}

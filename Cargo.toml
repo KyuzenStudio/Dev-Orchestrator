@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["apps/desktop", "crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.2.0"
+
+[workspace.dependencies]
+orchestrator-core = { path = "crates/orchestrator-core" }
+orchestrator-platform = { path = "crates/orchestrator-platform" }
+orchestrator-app = { path = "crates/orchestrator-app" }
+serde = { version = "=1.0.228", features = ["derive"] }
+toml = "=1.2.3"
+dunce = "=1.0.5"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+opt-level = 2
