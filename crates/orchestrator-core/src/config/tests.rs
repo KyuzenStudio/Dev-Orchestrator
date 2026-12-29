@@ -26,6 +26,34 @@ program = "demo"
 "#;
 
 #[test]
+fn profiles_and_checks_round_trip_and_reject_unsafe_probes() {
+    let form = FormDocument::read(SAMPLE).unwrap();
+    let mut service = form.services[0].clone();
+    service.profiles = vec!["Testing webhook".into()];
+    service.readiness = Some("http://localhost:3000/health".into());
+    service.restart_limit = 3;
+    let text = form.render("Demo", Some((Some(0), &service))).unwrap();
+    assert_eq!(FormDocument::read(&text).unwrap().services[0], service);
+    let parse = |text: &str| Project::parse(std::env::current_dir().unwrap(), text);
+    let project = parse(&text).unwrap();
+    assert_eq!(
+        project
+            .selection(crate::Action::Profile, Some("Testing webhook"))
+            .unwrap(),
+        HashSet::from([0, 1])
+    );
+    for check in [
+        "http://remote.test:80",
+        "tcp://localhost:0",
+        "log: ",
+        "http://localhost:80@evil:80",
+    ] {
+        assert!(parse(&text.replace("http://localhost:3000/health", check)).is_err());
+    }
+    assert!(parse(&text.replace("restart_limit = 3", "task = true")).is_err());
+}
+
+#[test]
 fn form_creates_services_with_literal_values_and_no_placeholder() {
     let text = FormDocument::empty("Demo");
     let form = FormDocument::read(&text).unwrap();
@@ -62,6 +90,46 @@ fn form_creates_services_with_literal_values_and_no_placeholder() {
     let project = Project::parse(std::env::current_dir().unwrap(), &text).unwrap();
     assert_eq!(project.name, "New name");
     assert_eq!(project.levels, [vec![0], vec![1]]);
+}
+
+#[test]
+fn duplicate_is_a_new_draft_with_distinct_ids_and_unchanged_dependencies() {
+    let source = SAMPLE.replace("program = \"demo\"", "program = 'demo' # keep me");
+    let form = FormDocument::read(&source).unwrap();
+    let copy = form.duplicate_service(0).unwrap();
+    assert_eq!(
+        copy,
+        Service {
+            id: "app-copy".into(),
+            name: "App (copy)".into(),
+            ..form.services[0].clone()
+        }
+    );
+    assert_eq!(form.render("Demo", None).unwrap(), source);
+    let updated = form.render("Demo", Some((None, &copy))).unwrap();
+    assert!(updated.contains("# keep me"));
+    let draft = FormDocument::read(&updated).unwrap();
+    assert_eq!(draft.services[..3], form.services);
+    assert_eq!(draft.services[3], copy);
+    assert_eq!(draft.duplicate_service(0).unwrap().id, "app-copy-2");
+    assert_eq!(draft.duplicate_service(0).unwrap().name, "App (copy 2)");
+    assert!(draft.duplicate_service(4).is_err());
+    Project::parse(std::env::current_dir().unwrap(), &updated).unwrap();
+}
+
+#[test]
+fn duplicate_respects_id_length_and_project_size_limits() {
+    let mut form = FormDocument::read(SAMPLE).unwrap();
+    form.services[0].id = "a".repeat(64);
+    let first = form.duplicate_service(0).unwrap();
+    assert_eq!(first.id.len(), 64);
+    assert!(first.id.ends_with("-copy"));
+    form.services.push(first);
+    let second = form.duplicate_service(0).unwrap();
+    assert_eq!(second.id.len(), 64);
+    assert!(second.id.ends_with("-copy-2"));
+    form.services.resize(64, Service::default());
+    assert!(form.duplicate_service(0).is_err());
 }
 
 #[test]

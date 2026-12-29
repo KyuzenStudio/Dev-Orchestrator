@@ -4,8 +4,12 @@ use std::process::ExitStatus;
 #[derive(Default)]
 pub struct Runtime {
     pub state: State,
+    pub limit: u8,
+    pub attempts: u8,
+    pub sample: Option<(std::time::Instant, u64)>,
     pub discovery: Option<Arc<std::sync::OnceLock<orchestrator_core::Endpoint>>>,
     pub process: Option<Process>,
+    pub probe: Option<Arc<AtomicBool>>,
     pub observer: Option<(u64, usize, std::sync::mpsc::Sender<Transition>)>,
 }
 
@@ -32,6 +36,22 @@ impl Runtime {
 
     pub fn exited(&mut self, status: ExitStatus, logs: &Logs, id: &str) {
         self.state.exit_code = status.code();
+        self.state.readiness = Readiness::Unchecked;
+        self.state.error = None;
+        self.probe = None;
+        if self.attempts < self.limit {
+            let seconds = 1u64 << self.attempts.min(5);
+            self.attempts += 1;
+            self.state.retry_at = Some(now() + seconds * 1000);
+            logs.push(
+                id,
+                Stream::System,
+                &format!(
+                    "Automatic restart {}/{} in {seconds}s.",
+                    self.attempts, self.limit
+                ),
+            );
+        }
         if status.success() {
             self.state.endpoint = None;
             self.discovery = None;

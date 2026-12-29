@@ -89,13 +89,14 @@ impl Row {
 }
 
 pub struct Console {
-    rows: VecDeque<Rc<Row>>,
+    pub(crate) rows: VecDeque<Rc<Row>>,
     pub selected: BTreeSet<u64>,
     pub service: Option<String>,
     pub stream: Option<Stream>,
     pub paused: bool,
     pub follow: bool,
     pub dropped: u64,
+    cursor: u64,
     pub scroll: UniformListScrollHandle,
 }
 
@@ -109,6 +110,7 @@ impl Default for Console {
             paused: false,
             follow: true,
             dropped: 0,
+            cursor: 0,
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -116,7 +118,11 @@ impl Default for Console {
 
 impl Console {
     pub fn append(&mut self, output: Output) {
-        self.dropped = output.dropped;
+        let previous = self.cursor;
+        if let Some(last) = output.lines.last() {
+            self.cursor = self.cursor.max(last.seq);
+        }
+        self.dropped = self.dropped.max(output.dropped);
         self.selected.retain(|seq| *seq > output.dropped);
         while self
             .rows
@@ -125,8 +131,13 @@ impl Console {
         {
             self.rows.pop_front();
         }
-        self.rows
-            .extend(output.lines.into_iter().map(|line| Rc::new(Row::new(line))));
+        self.rows.extend(
+            output
+                .lines
+                .into_iter()
+                .filter(|line| line.seq > previous || previous == 0)
+                .map(|line| Rc::new(Row::new(line))),
+        );
         if self.follow {
             self.scroll.scroll_to_bottom();
         }

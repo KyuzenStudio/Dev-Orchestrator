@@ -1,3 +1,4 @@
+mod actions;
 mod dashboard;
 mod diagnostics;
 mod form;
@@ -173,7 +174,7 @@ fn modal(focus: &FocusHandle, content: Div) -> impl IntoElement + use<> {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let confirming = matches!(self.page, Page::Stop | Page::Exit);
+        let confirming = self.page.is_confirmation();
         let background = match self.page {
             Page::Exit => &self.previous,
             _ => &self.page,
@@ -244,7 +245,7 @@ impl Render for Workspace {
                             .child(caption(if self.dashboard.is_none() {
                                 "No project selected"
                             } else if self.trusted {
-                                "Trusted project   ·   No readiness checks"
+                                "Trusted project   ·   Ctrl+Shift+P for commands"
                             } else {
                                 "Review required before starting"
                             })),
@@ -592,27 +593,46 @@ impl Workspace {
 
     fn confirmation(&self, cx: &Context<Self>) -> Div {
         let busy = self.pending.is_some();
-        let (heading, message, back, confirm) = if self.page == Page::Exit {
-            (
+        let (heading, message, back, confirm) = match &self.page {
+            Page::Exit => (
                 "Close Dev Orchestrator?",
-                "Stop all managed processes and discard any unsaved edits?",
+                div().child("Stop all managed processes and discard any unsaved edits?"),
                 self.previous.clone(),
                 button(cx, "Stop and exit", Quit),
-            )
-        } else {
-            (
+            ),
+            Page::Switch { root, name, .. } => (
+                "Switch projects?",
+                column().gap_1()
+                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                    .child(caption(root.display().to_string()).truncate())
+                    .child(div().mt_2().child("Keep this project running in the background, or stop it first. Switching never starts new services.")),
+                Page::Home,
+                button(cx, "Stop & Switch", StopAndSwitch),
+            ),
+            Page::Conflict(_,details)=>("Check listening ports",column().gap_2().child("Another process may already be using these ports. It will not be stopped.").child(div().id("conflicts").max_h(px(210.)).overflow_y_scroll().child(details.clone())).child(button(cx,"Copy details",CopyAddress(details.clone())).ghost()),Page::Home,button(cx,"Start anyway",StartAnyway)),
+            Page::Palette=>return self.palette_view(cx),
+            Page::Errors=>return self.error_center(cx),
+            Page::Stop => (
                 "Stop all services?",
-                "Services stop before their dependencies. After the timeout, remaining processes and their children are stopped by force.",
+                div().child("Services stop before their dependencies. After the timeout, remaining processes and their children are stopped by force."),
                 Page::Home,
                 action_button(cx, "confirm-stop-all", Control(Action::Stop, None))
                     .label("Stop all"),
-            )
+            ),
+            _ => unreachable!(),
         };
         column().child(title(heading)).child(message).child(
             row()
                 .mt_1()
                 .justify_end()
                 .child(button(cx, "Back", Show(back)).disabled(busy))
+                .when(matches!(self.page, Page::Switch { .. }), |bar| {
+                    bar.child(
+                        button(cx, "Keep running", KeepRunning)
+                            .primary()
+                            .disabled(busy),
+                    )
+                })
                 .child(confirm.danger().disabled(busy)),
         )
     }
@@ -646,7 +666,29 @@ impl Workspace {
                 ),
             Page::Review(ref launch) => {
                 let board = self.dashboard.as_ref().unwrap();
+                let can_run = launch
+                    .as_ref()
+                    .is_some_and(|requested| requested.target.is_some())
+                    || board.services.iter().any(|service| !service.task);
                 let label = match launch {
+                    Some(Launch {
+                        action: Action::Start,
+                        target: Some(id),
+                    }) if board
+                        .services
+                        .iter()
+                        .any(|service| service.id == *id && service.task) =>
+                    {
+                        "Trust & run task"
+                    }
+                    Some(Launch {
+                        action: Action::Restart,
+                        target: None,
+                    }) => "Trust & restart all",
+                    Some(Launch {
+                        action: Action::Profile,
+                        ..
+                    }) => "Trust & start profile",
                     Some(Launch {
                         action: Action::Restart,
                         ..
@@ -666,6 +708,9 @@ impl Workspace {
                     .child(column().gap_3().id("review").overflow_y_scroll().children(board.services.iter().map(|service|{
                         column().flex_shrink_0().gap_1().p_3().rounded_md().bg(rgb(BASE))
                             .child(format!("{}   ·   Stage {}   /   {}",service.name,service.level,service.id))
+                            .when(service.task,|card|card.child(caption("Quick task · manual only")))
+                            .when_some(service.readiness.as_ref(),|card,check|card.child(caption(format!("Readiness: {check}"))))
+                            .when(service.restart_limit>0,|card|card.child(caption(format!("Automatic restarts: up to {}",service.restart_limit)).text_color(rgb(WARNING))))
                             .when(service.shell,|card|card.child(div().text_color(rgb(WARNING)).child("Explicit shell: its arguments can execute scripts and additional commands.")))
                             .child(div().font_family(self.mono_font).text_color(rgb(BLUE)).child(format!("{:?}   {:?}",service.program,service.args)))
                             .child(caption(service.directory.clone())).child(caption(format!("Environment keys: {}",service.env_keys.join(", "))))
@@ -673,7 +718,7 @@ impl Workspace {
                     .when_some(run.target.as_ref(), |panel, id| panel.child(caption(format!("Selected: {id} and its required dependencies"))))
                     .child(row().child(back).when(!self.trusted,|actions|actions
                         .when(launch.is_none(), |actions| actions.child(button(cx, "Trust only", Approve(None)).disabled(busy)))
-                        .child(button(cx,label,Approve(Some(run))).primary().disabled(busy))))
+                        .when(can_run,|actions|actions.child(button(cx,label,Approve(Some(run))).primary().disabled(busy)))))
             }
             Page::Remove(index) => panel
                 .child(title(format!("Remove {}?", self.projects[index].name)))
@@ -713,7 +758,12 @@ impl Workspace {
         let above = neighbor(-1);
         let below = neighbor(1);
         let busy = self.page != Page::Home || self.pending.is_some();
-        let disabled = self.page != Page::Home || self.locked();
+        let running = self.active();
+        let switching = running
+            && self
+                .dashboard
+                .as_ref()
+                .is_some_and(|board| board.project.root != path);
         move |menu, _, _| {
             let move_item = |label, target| {
                 menu_item(
@@ -724,7 +774,16 @@ impl Workspace {
                 .disabled(busy)
             };
             menu.item(
-                menu_item(weak.clone(), "Open / reload", Open(path.clone())).disabled(disabled),
+                menu_item(
+                    weak.clone(),
+                    if switching {
+                        "Stop & Switch…"
+                    } else {
+                        "Open / reload"
+                    },
+                    Open(path.clone()),
+                )
+                .disabled(busy || (running && !switching)),
             )
             .item(
                 menu_item(
@@ -750,14 +809,16 @@ impl Workspace {
                 menu.item(move_item("Move down", target).icon(assets::IconName::ArrowDown))
             })
             .separator()
-            .item(menu_item(weak.clone(), "Remove…", Show(Page::Remove(index))).disabled(disabled))
+            .item(
+                menu_item(weak.clone(), "Remove…", Show(Page::Remove(index)))
+                    .disabled(busy || running),
+            )
         }
     }
 
     fn project_row(&self, index: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let entry = &self.projects[index];
         let arrange = self.page == Page::Home && self.pending.is_none();
-        let disabled = !arrange || self.active();
         let active = self
             .dashboard
             .as_ref()
@@ -789,6 +850,20 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .child(entry.name.clone()),
+            )
+            .when_some(
+                self.background
+                    .iter()
+                    .find(|project| project.root == entry.root),
+                |line, project| {
+                    line.child(
+                        caption(format!(
+                            "● {}",
+                            project.states.iter().filter(|state| state.active()).count()
+                        ))
+                        .text_color(rgb(SUCCESS)),
+                    )
+                },
             );
         row()
             .id(("project", index))
@@ -844,7 +919,7 @@ impl Workspace {
                                 .h(px(32.))
                                 .accessibility_label(format!("Open {}", entry.name))
                                 .tooltip(path)
-                                .disabled(disabled)
+                                .disabled(!arrange)
                                 .child(folder),
                         )
                     }),

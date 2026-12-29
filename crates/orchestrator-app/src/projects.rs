@@ -57,8 +57,27 @@ pub enum StartupPage {
     LastProject,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseMode {
+    #[default]
+    Ask,
+    Tray,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub close: CloseMode,
+    pub notifications: bool,
+    pub resources: bool,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Registry {
+    #[serde(default)]
+    pub preferences: Preferences,
     #[serde(default)]
     pub startup_page: StartupPage,
     #[serde(default)]
@@ -202,6 +221,20 @@ impl Registry {
         self.persist(projects, self.startup_page, self.last_project.clone())
     }
 
+    pub fn set_preferences(&mut self, preferences: Preferences) -> Result<()> {
+        let previous = self.preferences;
+        self.preferences = preferences;
+        let result = toml::to_string(self).map_err(storage).and_then(|text| {
+            replace(&self.file, self.previous.as_deref(), &text)?;
+            self.previous = Some(text);
+            Ok(())
+        });
+        if result.is_err() {
+            self.preferences = previous;
+        }
+        result
+    }
+
     fn persist(
         &mut self,
         projects: Vec<Entry>,
@@ -215,6 +248,7 @@ impl Registry {
             return Ok(());
         }
         let next = Self {
+            preferences: self.preferences,
             projects,
             startup_page,
             last_project,

@@ -85,6 +85,96 @@ impl Job {
         }
     }
 
+    fn private_bytes(&self, active: u32) -> Option<usize> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        #[repr(C)]
+        struct Members {
+            assigned: u32,
+            count: u32,
+            ids: [usize; 512],
+        }
+        if active > 512 {
+            return None;
+        }
+        let mut members = Members {
+            assigned: 0,
+            count: 0,
+            ids: [0; 512],
+        };
+        unsafe {
+            if QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                (&raw mut members).cast(),
+                size_of_val(&members) as u32,
+                std::ptr::null_mut(),
+            ) == 0
+                || members.assigned != members.count
+            {
+                return None;
+            }
+        }
+        members
+            .ids
+            .get(..members.count as usize)?
+            .iter()
+            .try_fold(0usize, |total, id| {
+                let mut stats = PROCESS_MEMORY_COUNTERS_EX::default();
+                let mut owned = 0;
+                unsafe {
+                    let handle = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        u32::try_from(*id).ok()?,
+                    );
+                    if handle.is_null() {
+                        return None;
+                    }
+                    let handle = OwnedHandle::from_raw_handle(handle);
+                    if IsProcessInJob(handle.as_raw_handle(), self.0.as_raw_handle(), &mut owned)
+                        == 0
+                        || owned == 0
+                        || K32GetProcessMemoryInfo(
+                            handle.as_raw_handle(),
+                            (&raw mut stats).cast(),
+                            size_of_val(&stats) as u32,
+                        ) == 0
+                    {
+                        return None;
+                    }
+                }
+                total.checked_add(stats.PrivateUsage)
+            })
+    }
+
+    pub fn usage(&self) -> io::Result<(u64, usize, Option<usize>)> {
+        let mut cpu = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let mut memory = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        unsafe {
+            check(QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut cpu).cast(),
+                size_of_val(&cpu) as u32,
+                std::ptr::null_mut(),
+            ))?;
+            check(QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut memory).cast(),
+                size_of_val(&memory) as u32,
+                std::ptr::null_mut(),
+            ))?;
+        }
+        Ok((
+            (cpu.TotalKernelTime + cpu.TotalUserTime) as u64,
+            memory.PeakJobMemoryUsed,
+            self.private_bytes(cpu.ActiveProcesses),
+        ))
+    }
+
     pub fn terminate(&self) -> io::Result<()> {
         unsafe { check(TerminateJobObject(self.0.as_raw_handle(), 1)) }
     }

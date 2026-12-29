@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use std::io::Read;
 
 fn helper_args() -> [&'static str; 3] {
@@ -281,4 +282,97 @@ fn bounded_redacted_log_cursor() {
         logs.push("db", Stream::Stderr, &"x".repeat(8192));
     }
     assert_eq!(logs.since(0).2.len(), 64);
+}
+
+#[test]
+fn profile_waits_for_fresh_log_and_reports_timeout() {
+    let engine = Engine::default();
+    let mut fixture = project();
+    fixture.services[0].profiles.push("Development".into());
+    fixture.services[1].readiness = Some("log:waiting".into());
+    fixture.services[2].task = true;
+    fixture.services[2].env.clear();
+    engine.open(fixture).unwrap();
+    let session = engine.current().unwrap();
+    engine.control(session.id, Action::Trust, None).unwrap();
+    engine
+        .control(session.id, Action::Profile, Some("Development"))
+        .unwrap();
+    let states = session.states();
+    assert_eq!(states[1].readiness, Readiness::Ready);
+    assert_eq!(states[0].status, Status::Running);
+    assert_eq!(states[2].status, Status::Stopped);
+    let usage = session.usage();
+    assert!(usage[1].as_ref().unwrap().peak > 0);
+    assert!(usage[1].as_ref().unwrap().memory.unwrap() > 0);
+    engine.control(session.id, Action::Start, None).unwrap();
+    assert_eq!(session.states()[2].status, Status::Stopped);
+    engine
+        .control(session.id, Action::Start, Some("other"))
+        .unwrap();
+    for _ in 0..100 {
+        if session.states()[2].pid.is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let task = &session.states()[2];
+    assert_eq!(task.status, Status::Exited);
+    assert_eq!(task.exit_code, Some(0));
+    assert_eq!(task.retry_at, None);
+    engine.control(session.id, Action::Stop, None).unwrap();
+    let mut fixture = project();
+    fixture.services[1].readiness = Some("log:impossible".into());
+    fixture.services[1].startup_timeout_ms = Some(500);
+    engine.open(fixture).unwrap();
+    let session = engine.current().unwrap();
+    session.logs.push("db", Stream::Stdout, "impossible");
+    engine.control(session.id, Action::Trust, None).unwrap();
+    engine
+        .control(session.id, Action::Start, Some("app"))
+        .unwrap();
+    let states = session.states();
+    assert_eq!(states[1].readiness, Readiness::TimedOut);
+    assert_eq!(states[0].error.as_ref().unwrap().code, "DependencyFailed");
+    assert!(states[1].pid.is_some());
+    engine.shutdown();
+}
+
+#[test]
+fn tcp_and_http_use_a_local_listener_and_require_http_success() {
+    use std::io::Write;
+    for kind in ["tcp", "http"] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut fixture = project();
+        fixture.services[1].readiness =
+            Some(format!("{kind}://{}", listener.local_addr().unwrap()));
+        fixture.services[1].startup_timeout_ms = Some(3000);
+        let session = Session::new(fixture);
+        if kind == "http" {
+            listener.set_nonblocking(true).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(||{
+                    for code in [503,200]{
+                        let deadline=std::time::Instant::now()+Duration::from_secs(4);
+                        loop {
+                            assert!(std::time::Instant::now()<deadline);
+                            if let Ok((mut socket,_))=listener.accept(){
+                                socket.set_nonblocking(false).unwrap();
+                                socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                                let mut data=[0;4096];
+                                assert!(socket.read(&mut data).unwrap()>0);
+                                write!(socket,"HTTP/1.1 {code} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                });
+                session.start(1);
+            });
+        } else {
+            session.start(1);
+        }
+        assert_eq!(session.states()[1].readiness, Readiness::Ready);
+        session.stop_all();
+    }
 }

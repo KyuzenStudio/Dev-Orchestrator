@@ -390,6 +390,81 @@ fn sidebar_drag_and_pin_keep_the_active_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn sidebar_switch_confirms_then_stops_and_opens_a_clean_dashboard(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let helper = std::env::current_exe().unwrap();
+    let destination = other.path().join(FILE);
+    let valid =
+        "version=1\nname='Destination'\n[[services]]\nid='app'\nname='App'\nprogram='unused'";
+    std::fs::write(&destination, valid).unwrap();
+    std::fs::write(directory.path().join(FILE), format!(
+        "version=1\nname='Source'\n[[services]]\nid='app'\nname='Test service'\nprogram='{}'\nargs=['--exact','tests::helper','--nocapture']\n[services.env]\nORCHESTRATOR_UI_TEST='yes'",
+        helper.display()
+    )).unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    let target = ("open-project", 1usize);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        for folder in [other.path(), directory.path()] {
+            view.update(cx, |view, cx| {
+                view.handle(Intent::Open(folder.into()), window, cx)
+            });
+            settle(&view, window, cx);
+        }
+        window.click("Start all", cx);
+        window.click("Trust & start all", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).active());
+        window.click(target, cx);
+        assert_modal_centered(window);
+        assert!(matches!(&view.read(cx).page, Page::Switch {name, ..} if name == "Destination"));
+        assert!(window.find("Stop & Switch").visible());
+        window.click("Back", cx);
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert!(view.read(cx).active());
+        window.click(target, cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).page, Page::Home);
+        let pid = view.read(cx).states[0].pid.unwrap();
+        std::fs::write(&destination, "invalid").unwrap();
+        window.click(target, cx);
+        window.click("Stop & Switch", cx);
+        settle(&view, window, cx);
+        assert!(
+            view.read(cx)
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("Destination")
+        );
+        assert_eq!(view.read(cx).states[0].pid, Some(pid));
+        std::fs::write(&destination, valid).unwrap();
+        window.click("Pause", cx);
+        window.click(target, cx);
+        window.click("Stop & Switch", cx);
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert!(window.try_find("Stop & Switch").is_none());
+        assert!(view.read(cx).stop_progress().is_some());
+        assert_eq!(window.find(target).disabled(), Some(true));
+        settle(&view, window, cx);
+        let workspace = view.read(cx);
+        assert_eq!(
+            workspace.dashboard.as_ref().unwrap().project.name,
+            "Destination"
+        );
+        assert_eq!(workspace.states[0].status, Status::Stopped);
+        assert!(workspace.problem.is_none() && workspace.stop_progress().is_none());
+        assert!(!workspace.trusted && !workspace.active() && !workspace.console.paused);
+        assert!(workspace.console.visible("").is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn welcome_opens_recent_projects_without_starting_services(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let catalog = directory.path().join("catalog");
@@ -572,6 +647,63 @@ fn project_form_creates_edits_and_saves_without_raw_toml(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn duplicate_service_is_editable_masked_and_only_written_on_save(cx: &mut TestAppContext) {
+    use orchestrator_core::config::FormDocument;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join(FILE);
+    let original = "version=1\nname='Demo'\n[[services]]\nid='db'\nname='Database'\nprogram='unused'\n\
+        [[services]]\nid='api'\nname='API'\nprogram='unused'\nargs=['two words', '']\ncwd='.'\n\
+        description='Backend'\nendpoint='http://localhost:8081'\ndepends_on=['db']\n\
+        startup_timeout_ms=3000\nshutdown_timeout_ms=2000\n[services.env]\nTEST='private'\n";
+    std::fs::write(&file, original).unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Configure", cx);
+        settle(&view, window, cx);
+        window.click(("duplicate-service", 1usize), cx);
+        window.click("Cancel", cx);
+        assert_eq!(
+            view.read(cx).form.as_ref().unwrap().document.services.len(),
+            2
+        );
+        window.click(("duplicate-service", 1usize), cx);
+        let fields = view
+            .read(cx)
+            .form
+            .as_ref()
+            .unwrap()
+            .service
+            .as_ref()
+            .unwrap();
+        assert!(fields.env[0].1.read(cx).presentation().is_masked());
+        assert_eq!(fields.id.read(cx).value().as_str(), "api-copy");
+        fields
+            .name
+            .clone()
+            .update(cx, |input, cx| input.set_value("Second API", window, cx));
+        window.click("Add to draft", cx);
+        settle(&view, window, cx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        window.click("Save", cx);
+        settle(&view, window, cx);
+        let saved = FormDocument::read(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut source = FormDocument::read(original).unwrap().services;
+        assert_eq!(saved.services[..2], source);
+        let mut copy = source.pop().unwrap();
+        copy.id = "api-copy".into();
+        copy.name = "Second API".into();
+        assert_eq!(saved.services[2], copy);
+        assert!(!view.read(cx).trusted && !view.read(cx).active());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn dashboard_add_service_cancel_and_raw_editor_share_an_unsaved_draft(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join(FILE);
@@ -638,6 +770,7 @@ fn updates_are_manual_and_downloads_do_not_lock_navigation(cx: &mut TestAppConte
     cx.update_window(handle, |_, window, cx| {
         settle(&view, window, cx);
         window.click("Settings", cx);
+        window.click("App updates", cx);
         assert!(matches!(view.read(cx).updates, Updates::Idle));
         assert!(window.find("Check for updates").visible());
         assert!(window.find("releases").visible());
@@ -684,7 +817,11 @@ fn startup_choice_applies_on_next_launch_and_never_starts_services(cx: &mut Test
         settle(&view, window, cx);
         assert_eq!(view.read(cx).startup_page, StartupPage::Welcome);
         window.click("Settings", cx);
-        window.click("Last project", cx);
+        window.click("Startup page", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "down down enter");
+    cx.update_window(handle, |_, window, cx| {
         settle(&view, window, cx);
         assert_eq!(view.read(cx).page, Page::Settings);
         assert_eq!(view.read(cx).startup_page, StartupPage::LastProject);
@@ -707,7 +844,11 @@ fn startup_choice_applies_on_next_launch_and_never_starts_services(cx: &mut Test
         assert_eq!(view.read(cx).states[0].status, Status::Stopped);
         assert!(window.find("Start all").visible());
         window.click("Settings", cx);
-        window.click("Welcome", cx);
+        window.click("Startup page", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.update_window(handle, |_, window, cx| {
         settle(&view, window, cx);
         assert!(view.read(cx).dashboard.is_some());
     })
@@ -736,20 +877,25 @@ fn settings_fills_the_content_pane_without_covering_navigation(cx: &mut TestAppC
         settle(&view, window, cx);
         window.click("Settings", cx);
         let welcome_back = window.find("Back").bounds();
-        assert!(welcome_back.right() > px(1560.) && welcome_back.top() < px(40.));
+        let general = window.find("General").bounds();
+        assert!(general.left() < px(40.) && welcome_back.top() < px(40.));
+        assert!(welcome_back.right() > px(1100.) && welcome_back.right() < px(1400.));
         window.click("Back", cx);
         view.update(cx, |view, cx| {
             view.handle(Intent::Open(directory.path().into()), window, cx)
         });
         settle(&view, window, cx);
         let sidebar = window.find("Settings").bounds();
-        let dashboard_action = window.find("Stop all").bounds();
         window.click("Settings", cx);
         assert_eq!(window.find("Settings").bounds(), sidebar);
         assert!(window.find("Add project").visible());
         let back = window.find("Back").bounds();
+        let navigation = window.find("Services").bounds();
+        assert!(navigation.left() > sidebar.right());
+        assert!(window.find("Startup page").bounds().left() > navigation.right());
+        assert!(back.right() > welcome_back.right());
+        window.click("Services", cx);
         let density = window.find("Compact rows").bounds();
-        assert_eq!(back.right(), dashboard_action.right());
         assert_eq!(density.right(), back.right());
         assert!(back.top() < px(40.) && density.top() < px(180.));
         assert!(density.left() > sidebar.right());
@@ -761,6 +907,59 @@ fn settings_fills_the_content_pane_without_covering_navigation(cx: &mut TestAppC
         assert!(window.find("Start all").visible());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_search_filters_across_sections_and_clears_before_leaving(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        window.click("Settings", cx);
+        assert!(window.find("Startup page").visible());
+        assert!(window.try_find("Resource monitor").is_none());
+        assert!(window.find("Background failure notifications").visible());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "ctrl-f c p u");
+    cx.update_window(handle, |_, window, cx| {
+        let search = view.read(cx).settings_search.clone();
+        assert!(search.read(cx).focus_handle(cx).is_focused(window));
+        assert_eq!(search.read(cx).value(), "cpu");
+        assert!(window.find("Resource monitor").visible());
+        assert!(window.try_find("Startup page").is_none());
+        assert!(window.try_find("Compact rows").is_none());
+        assert!(view.read(cx).search.read(cx).value().is_empty());
+        search.update(cx, |input, cx| {
+            input.set_value("nothing-matches", window, cx)
+        });
+        window.draw(cx).clear(cx);
+        assert!(window.find("Clear search").visible());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.find("Startup page").visible());
+        assert_eq!(view.read(cx).page, Page::Settings);
+        let search = view.read(cx).settings_search.clone();
+        assert!(search.read(cx).value().is_empty());
+        search.update(cx, |input, cx| {
+            input.set_value("  TRAY  close ", window, cx)
+        });
+        window.draw(cx).clear(cx);
+        assert!(window.find("On close").visible());
+        assert!(window.try_find("Startup page").is_none());
+        window.click("Services", cx);
+        assert!(search.read(cx).value().is_empty());
+        assert!(window.find("Compact rows").visible());
+        assert!(window.find("Resource monitor").visible());
+        window.click("Keyboard shortcuts", cx);
+        assert!(window.try_find("Resource monitor").is_none());
+        assert!(window.find("Back").visible());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    assert_eq!(view.read_with(cx, |view, _| view.page.clone()), Page::Home);
 }
 
 #[gpui_kit::test]
@@ -822,6 +1021,7 @@ fn dashboard_keeps_four_services_above_output_at_minimum_size(cx: &mut TestAppCo
     cx.simulate_keystrokes(handle, "ctrl-,");
     cx.update_window(handle, |_, window, cx| {
         assert_eq!(view.read(cx).page, Page::Settings);
+        window.click("Services", cx);
         window.click("Compact rows", cx);
         window.click("Back", cx);
         assert!(row_distance(window) < normal_height);
@@ -1217,4 +1417,159 @@ fn dashboard_trust_control_and_logs(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert_eq!(cx.opened_url().as_deref(), Some("https://127.0.0.1:7210"));
+}
+
+#[gpui_kit::test]
+fn palette_filters_actions_and_preferences_persist(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| settle(&view, window, cx))
+        .unwrap();
+    cx.simulate_keystrokes(handle, "ctrl-shift-p");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).page, Page::Palette);
+        view.read(cx)
+            .palette
+            .clone()
+            .update(cx, |input, cx| input.set_value("settings", window, cx));
+        assert_eq!(view.read(cx).commands(cx).len(), 1);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(view.read(cx).page, Page::Settings);
+        window.click("Services", cx);
+        window.click("Resource monitor", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).preferences.resources);
+        window.click("General", cx);
+        window.click("On close", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "down down down enter");
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert_eq!(
+            view.read(cx).preferences.close,
+            orchestrator_app::projects::CloseMode::Exit
+        );
+    })
+    .unwrap();
+    let client = Client::connect(directory.path().join("catalog"));
+    assert!(
+        matches!(client.replies.recv_timeout(Duration::from_secs(2)).unwrap(),Ok(orchestrator_app::Response::Loaded{preferences,..}) if preferences.resources && preferences.close==orchestrator_app::projects::CloseMode::Exit)
+    );
+}
+
+#[gpui_kit::test]
+fn detects_and_reviews_templates_without_launching(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("go.mod"), []).unwrap();
+    std::fs::write(
+        directory.path().join(FILE),
+        "version=1\nname='Demo'\n[[services]]\nid='go'\nname='Original'\nprogram='unused'",
+    )
+    .unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Configure", cx);
+        settle(&view, window, cx);
+        window.click("Detect services", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).suggestions.len(), 1);
+        window.click(("preset", 0usize), cx);
+        let fields = view
+            .read(cx)
+            .form
+            .as_ref()
+            .unwrap()
+            .service
+            .as_ref()
+            .unwrap();
+        assert_eq!(fields.id.read(cx).value().as_ref(), "go-2");
+        window.click("Cancel", cx);
+        window.click("Templates", cx);
+        assert!(view.read(cx).suggestions.len() > 4);
+        assert!(!view.read(cx).active());
+        assert_eq!(
+            orchestrator_core::config::Project::load(directory.path())
+                .unwrap()
+                .services
+                .len(),
+            1
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn profile_port_review_and_error_navigation(cx: &mut TestAppContext) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let config = format!(
+        "version=1\nname='Demo'\n[[services]]\nid='api'\nname='API'\nprofiles=['Backend']\nprogram='missing-demo-8721.exe'\nendpoint='{}'",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(directory.path().join(FILE), config).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        assert!(window.find("run-profile").visible());
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Profile(Some("Backend".into())), window, cx)
+        });
+        window.draw(cx).clear(cx);
+        window.click("start-profile", cx);
+        window.click("Trust & start profile", cx);
+        settle(&view, window, cx);
+        assert!(matches!(view.read(cx).page, Page::Conflict(..)));
+        assert!(!view.read(cx).active());
+        window.click("Start anyway", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).states[0].status, Status::Failed);
+        window.click("Errors (1)", cx);
+        window.click("Show logs · api", cx);
+        assert_eq!(view.read(cx).console.service.as_deref(), Some("api"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_task_only_projects_require_an_individual_launch(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(FILE),format!("version=1\nname='Demo'\n[[services]]\nid='task'\nname='Build'\nprogram='{}'\nargs=['--exact','tests::helper']\ntask=true",std::env::current_exe().unwrap().display())).unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        assert_eq!(window.find("Start all").disabled(), Some(true));
+        window.click("Review & trust", cx);
+        assert!(window.try_find("Trust & start all").is_none());
+        window.click("Back", cx);
+        window.within(("service", 0usize)).click("Start", cx);
+        window.click("Trust & run task", cx);
+        settle(&view, window, cx);
+        for _ in 0..100 {
+            if view.read(cx).states[0].status == Status::Exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            view.update(cx, |view, cx| view.poll(window, cx));
+        }
+        assert_eq!(view.read(cx).states[0].exit_code, Some(0));
+        assert!(!view.read(cx).active());
+    })
+    .unwrap();
 }

@@ -31,6 +31,12 @@ fn array(items: &[String]) -> Array {
 }
 
 fn patch(table: &mut dyn TableLike, old: &Service, new: &Service) -> Result<()> {
+    if old.task != new.task {
+        set(table, "task", new.task);
+    }
+    if old.restart_limit != new.restart_limit {
+        set(table, "restart_limit", i64::from(new.restart_limit));
+    }
     for (key, before, after) in [
         ("id", &old.id, &new.id),
         ("name", &old.name, &new.name),
@@ -47,6 +53,7 @@ fn patch(table: &mut dyn TableLike, old: &Service, new: &Service) -> Result<()> 
             new.description.clone(),
         ),
         ("cwd", old.cwd.clone(), new.cwd.clone()),
+        ("readiness", old.readiness.clone(), new.readiness.clone()),
         (
             "endpoint",
             old.endpoint.clone().map(String::from),
@@ -63,6 +70,7 @@ fn patch(table: &mut dyn TableLike, old: &Service, new: &Service) -> Result<()> 
     }
     for (key, before, after) in [
         ("args", &old.args, &new.args),
+        ("profiles", &old.profiles, &new.profiles),
         ("depends_on", &old.depends_on, &new.depends_on),
     ] {
         if before != after {
@@ -137,6 +145,44 @@ impl FormDocument {
             name: config.name,
             services: config.services,
         })
+    }
+
+    pub fn duplicate_service(&self, index: usize) -> Result<Service> {
+        if self.services.len() >= 64 {
+            return Err(Error::invalid("A project can have up to 64 services."));
+        }
+        let original = self
+            .services
+            .get(index)
+            .ok_or_else(|| Error::state("Service not found."))?;
+        if !valid_id(&original.id) {
+            return Err(Error::invalid(
+                "Fix the service ID before duplicating this service.",
+            ));
+        }
+        let mut number = 1;
+        loop {
+            let (suffix, label) = if number == 1 {
+                ("-copy".to_owned(), "(copy)".to_owned())
+            } else {
+                (format!("-copy-{number}"), format!("(copy {number})"))
+            };
+            let prefix = &original.id[..original.id.len().min(64 - suffix.len())];
+            let id = format!("{prefix}{suffix}");
+            let name = format!("{} {label}", original.name);
+            if !self
+                .services
+                .iter()
+                .any(|item| item.id == id || item.name == name)
+            {
+                return Ok(Service {
+                    id,
+                    name,
+                    ..original.clone()
+                });
+            }
+            number += 1;
+        }
     }
 
     pub fn render(&self, name: &str, edit: Option<(Option<usize>, &Service)>) -> Result<String> {

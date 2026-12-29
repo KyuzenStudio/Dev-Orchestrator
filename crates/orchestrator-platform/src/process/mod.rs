@@ -124,6 +124,10 @@ impl Process {
         self.child.id()
     }
 
+    pub fn usage(&self) -> io::Result<(u64, usize, Option<usize>)> {
+        self.job.usage()
+    }
+
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }

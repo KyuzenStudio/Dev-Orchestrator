@@ -1,39 +1,215 @@
 use super::*;
+use crate::app::SettingsSection;
 use crate::updates::Updates;
-use orchestrator_app::projects::StartupPage;
+use gpui_kit::component::switch::Switch;
+use orchestrator_app::projects::{CloseMode, Preferences, StartupPage};
 use orchestrator_app::update::{REPOSITORY, VERSION};
 
-impl Workspace {
-    fn startup_section(&self, cx: &Context<Self>) -> Div {
-        let choices = [
-            (StartupPage::Welcome, "Welcome"),
-            (StartupPage::LastProject, "Last project"),
-        ];
-        column()
-            .flex_shrink_0()
-            .gap_3()
-            .child(self.section("STARTUP"))
+const CONTENT_WIDTH: f32 = 820.;
+
+impl SettingsSection {
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::Services,
+        Self::Shortcuts,
+        Self::Updates,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Services => "Services",
+            Self::Shortcuts => "Keyboard shortcuts",
+            Self::Updates => "App updates",
+        }
+    }
+
+    fn icon(self) -> assets::IconName {
+        match self {
+            Self::General => assets::IconName::SlidersHorizontal,
+            Self::Services => assets::IconName::Monitor,
+            Self::Shortcuts => assets::IconName::Keyboard,
+            Self::Updates => assets::IconName::RefreshCw,
+        }
+    }
+}
+
+struct Setting {
+    label: &'static str,
+    description: String,
+    keywords: &'static str,
+    control: AnyElement,
+    error: bool,
+}
+
+impl Setting {
+    fn new(label: &'static str, description: impl Into<String>, control: impl IntoElement) -> Self {
+        Self {
+            label,
+            description: description.into(),
+            keywords: "",
+            control: control.into_any_element(),
+            error: false,
+        }
+    }
+
+    fn keywords(mut self, keywords: &'static str) -> Self {
+        self.keywords = keywords;
+        self
+    }
+
+    fn matches(&self, query: &str, section: SettingsSection, group: &str) -> bool {
+        let text = format!(
+            "{} {group} {} {} {}",
+            section.label(),
+            self.label,
+            self.description,
+            self.keywords
+        )
+        .to_lowercase();
+        query.split_whitespace().all(|word| text.contains(word))
+    }
+
+    fn render(self) -> Div {
+        row()
+            .gap_5()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
             .child(
-                row()
-                    .gap_4()
+                column()
+                    .flex_1()
+                    .gap_1()
                     .child(
-                        column()
-                            .flex_1()
-                            .gap_1()
-                            .child("When Dev Orchestrator opens")
-                            .child(caption("Services always start manually.")),
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(self.label),
                     )
-                    .child(row().children(choices.into_iter().map(|(page, label)| {
-                        button(cx, label, SetStartupPage(page))
-                            .when(self.startup_page == page, |button| {
-                                button.primary().icon(IconName::Check)
-                            })
-                            .disabled(self.pending.is_some())
-                    }))),
+                    .when(!self.description.is_empty(), |column| {
+                        column.child(
+                            caption(self.description)
+                                .text_size(px(13.))
+                                .line_height(px(19.))
+                                .when(self.error, |label| label.text_color(rgb(ERROR))),
+                        )
+                    }),
+            )
+            .child(div().flex_shrink_0().child(self.control))
+    }
+}
+
+impl Workspace {
+    fn settings_navigation(&self, searching: bool, cx: &Context<Self>) -> Div {
+        column()
+            .w(px(210.))
+            .flex_shrink_0()
+            .bg(rgb(0x181c23))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .px_3()
+            .py_4()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Workspace settings"),
+            )
+            .child(
+                div().my_3().child(
+                    Input::new(&self.settings_search)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .with_size(px(14.))
+                                .text_color(rgb(MUTED)),
+                        )
+                        .cleanable(true),
+                ),
+            )
+            .children(SettingsSection::ALL.into_iter().map(|section| {
+                let selected = !searching && section == self.settings_section;
+                let label = section.label();
+                div()
+                    .rounded_md()
+                    .when(selected, |nav| nav.bg(rgb(0x2a323f)))
+                    .child(
+                        action_button(cx, label, SelectSettings(section))
+                            .ghost()
+                            .w_full()
+                            .h(px(32.))
+                            .accessibility_label(label)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap_3()
+                                    .text_color(rgb(if selected { TEXT } else { 0xb1bac6 }))
+                                    .child(
+                                        Icon::new(section.icon())
+                                            .with_size(px(15.))
+                                            .text_color(rgb(if selected { BLUE } else { MUTED })),
+                                    )
+                                    .child(label),
+                            ),
+                    )
+            }))
+    }
+
+    fn choice<Value: std::marker::Copy + Eq + 'static>(
+        &self,
+        cx: &Context<Self>,
+        name: &'static str,
+        selected: Value,
+        choices: &'static [(Value, &'static str)],
+        change: impl Fn(Value) -> Intent + 'static,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        let label = choices
+            .iter()
+            .find(|(value, _)| *value == selected)
+            .expect("current setting must be a menu choice")
+            .1;
+        Button::new(name)
+            .tab_stop(true)
+            .w(px(158.))
+            .accessibility_label(format!("{name}: {label}"))
+            .child(
+                row().w_full().justify_between().child(label).child(
+                    Icon::new(assets::IconName::ChevronsUpDown)
+                        .with_size(px(14.))
+                        .text_color(rgb(MUTED)),
+                ),
+            )
+            .disabled(self.pending.is_some())
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().fold(menu, |menu, &(value, label)| {
+                    menu.item(
+                        menu_item(weak.clone(), label, change(value)).checked(value == selected),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    fn toggle(
+        &self,
+        cx: &Context<Self>,
+        label: &'static str,
+        enabled: bool,
+        intent: Intent,
+    ) -> Switch {
+        Switch::new(label)
+            .accessibility_label(label)
+            .checked(enabled)
+            .color(rgb(0x4386bf))
+            .disabled(self.pending.is_some())
+            .on_change(
+                cx.listener(move |view, _, window, cx| view.handle(intent.clone(), window, cx)),
             )
     }
 
-    fn update_section(&self, cx: &Context<Self>) -> Div {
+    fn update_setting(&self, cx: &Context<Self>) -> Setting {
         use Updates::*;
         let status = match &self.updates {
             Idle => format!("Check for stable releases from {REPOSITORY} on GitHub."),
@@ -48,7 +224,7 @@ impl Workspace {
                 release.tag()
             ),
             Downloading { shown, .. } => format!("Downloading… {shown}%"),
-            Ready(download) if self.active() => format!(
+            Ready(download) if self.any_active() => format!(
                 "{} verified. Stop all services before installing.",
                 download.tag()
             ),
@@ -72,29 +248,182 @@ impl Workspace {
             Ready(_) => Some(
                 button(cx, "Install update", InstallUpdate)
                     .primary()
-                    .disabled(self.locked()),
+                    .disabled(self.any_active() || self.pending.is_some()),
             ),
             _ => None,
         };
-        column()
-            .flex_shrink_0()
-            .gap_3()
-            .child(self.section("APP UPDATES"))
-            .child(
-                row()
-                    .gap_4()
-                    .child(
-                        column()
-                            .flex_1()
-                            .gap_1()
-                            .child(format!("Dev Orchestrator  ·  {VERSION}"))
-                            .child(
-                                caption(status).when(matches!(self.updates, Failed(_)), |label| {
-                                    label.text_color(rgb(ERROR))
-                                }),
-                            ),
+        let controls = row()
+            .when(matches!(self.updates, Ready(_)), |row| {
+                row.child(button(cx, "Discard", DiscardUpdate).ghost())
+            })
+            .children(action);
+        let mut setting = Setting::new(
+            "Dev Orchestrator",
+            format!("Version {VERSION} · {status}"),
+            controls,
+        )
+        .keywords("check download install");
+        setting.error = matches!(self.updates, Failed(_));
+        setting
+    }
+
+    fn shortcut(&self, action: &'static str, keys: &'static str) -> Setting {
+        Setting::new(
+            action,
+            "",
+            div()
+                .font_family(self.mono_font)
+                .text_size(px(12.))
+                .bg(rgb(PANEL))
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .px_2()
+                .py_1()
+                .child(keys),
+        )
+        .keywords(keys)
+    }
+
+    fn settings_groups(
+        &self,
+        section: SettingsSection,
+        cx: &Context<Self>,
+    ) -> Vec<(&'static str, Vec<Setting>)> {
+        use SettingsSection::*;
+        let settings = self.preferences;
+        match section {
+            General => vec![
+            (
+                "Window behavior",
+                vec![
+                    Setting::new(
+                        "On startup",
+                        "Choose the page to open. Services always start manually.",
+                        self.choice(
+                            cx,
+                            "Startup page",
+                            self.startup_page,
+                            &[
+                                (StartupPage::Welcome, "Welcome"),
+                                (StartupPage::LastProject, "Last project"),
+                            ],
+                            SetStartupPage,
+                        ),
                     )
-                    .child(
+                    .keywords("welcome last project"),
+                    Setting::new(
+                        "On close",
+                        "Choose what happens to running services when you close the window.",
+                        self.choice(
+                            cx,
+                            "On close",
+                            settings.close,
+                            &[
+                                (CloseMode::Ask, "Ask every time"),
+                                (CloseMode::Tray, "Minimize to tray"),
+                                (CloseMode::Exit, "Stop all and exit"),
+                            ],
+                            move |close| SetPreferences(Preferences { close, ..settings }),
+                        ),
+                    )
+                    .keywords("ask every time minimize to tray stop all and exit"),
+                ],
+            ),
+            (
+                "Notifications",
+                vec![Setting::new(
+                    "Background failure notifications",
+                    "Show a Windows notification if a service fails while this window is in the background.",
+                    self.toggle(
+                        cx,
+                        "Background failure notifications",
+                        settings.notifications,
+                        SetPreferences(Preferences {
+                            notifications: !settings.notifications,
+                            ..settings
+                        }),
+                    ),
+                )],
+            ),
+            ],
+            Services => vec![
+            (
+                "Dashboard",
+                vec![
+                    Setting::new(
+                        "Compact rows",
+                        "Hide service descriptions, folders and dependency details in this window.",
+                        self.toggle(cx, "Compact rows", self.compact, Compact),
+                    )
+                    .keywords("appearance density"),
+                    Setting::new(
+                        "Resource monitor",
+                        "Show CPU, memory and uptime for each service. Project totals include owned child processes.",
+                        self.toggle(
+                            cx,
+                            "Resource monitor",
+                            settings.resources,
+                            SetPreferences(Preferences {
+                                resources: !settings.resources,
+                                ..settings
+                            }),
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "Workspace",
+                vec![
+                    Setting::new(
+                        "Log history",
+                        "Output stays in memory until either limit is reached.",
+                        caption("1,000 lines / 512 KiB"),
+                    ),
+                    Setting::new(
+                        "Service startup",
+                        "Opening a project never starts its services.",
+                        caption("Manual"),
+                    ),
+                    Setting::new(
+                        "Readiness checks",
+                        "Configure checks in the service editor. Running alone does not mean ready.",
+                        caption("Optional per service"),
+                    ),
+                ],
+            ),
+            ],
+            Shortcuts => {
+                let (context, mut shortcuts) = if self.dashboard.is_some() {
+                    ("Project workspace", vec![
+                        self.shortcut("Add project", "Ctrl+O"),
+                        self.shortcut("Search logs", "Ctrl+F"),
+                        self.shortcut("Validate and save configuration", "Ctrl+S"),
+                    ])
+                } else {
+                    ("Welcome", vec![
+                        self.shortcut("Open folder", "Ctrl+O"),
+                        self.shortcut("New configuration", "Ctrl+N"),
+                        self.shortcut("Open recent project", "Ctrl+1–9"),
+                    ])
+                };
+                shortcuts.push(self.shortcut("Workspace settings", "Ctrl+,"));
+                shortcuts.push(self.shortcut("Command palette", "Ctrl+Shift+P"));
+                vec![
+                    (context, shortcuts),
+                    ("In settings", vec![
+                        self.shortcut("Search settings", "Ctrl+F"),
+                        self.shortcut("Clear search or go back", "Esc"),
+                    ]),
+                ]
+            }
+            Updates => vec![(
+                "Stable releases",
+                vec![
+                    self.update_setting(cx),
+                    Setting::new(
+                        "Release history",
+                        "View release notes and previous versions on GitHub.",
                         Button::new("releases")
                             .small()
                             .tab_stop(true)
@@ -105,115 +434,101 @@ impl Workspace {
                             .on_click(|_, _, cx| {
                                 cx.open_url(&format!("https://github.com/{REPOSITORY}/releases"))
                             }),
-                    )
-                    .when(matches!(self.updates, Ready(_)), |row| {
-                        row.child(button(cx, "Discard", DiscardUpdate).ghost())
-                    })
-                    .children(action),
-            )
+                    ),
+                ],
+            ),
+        ],
+        }
     }
 
     pub(super) fn settings_view(&self, cx: &Context<Self>) -> Div {
-        let shortcuts = if self.dashboard.is_some() {
-            [
-                ("Add project", "Ctrl+O"),
-                ("Search logs", "Ctrl+F"),
-                ("Validate and save configuration", "Ctrl+S"),
-                ("Back", "Esc"),
-            ]
+        let query = self.settings_search.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
+        let heading = if searching {
+            "Search results"
         } else {
-            [
-                ("Open folder", "Ctrl+O"),
-                ("New configuration", "Ctrl+N"),
-                ("Open recent project", "Ctrl+1–9"),
-                ("Back", "Esc"),
-            ]
+            self.settings_section.label()
         };
-        let density = if self.compact {
-            "Show details"
-        } else {
-            "Compact rows"
-        };
-        let details = if self.compact {
-            "Compact rows hide secondary service details in this window."
-        } else {
-            "Detailed rows show service descriptions, folders and dependencies in this window."
-        };
-        column()
-            .flex_1()
-            .p_5()
-            .gap_6()
-            .child(
+        let mut content = column().w_full().max_w(px(CONTENT_WIDTH)).gap_6().pb_6();
+        let mut empty = true;
+        for section in SettingsSection::ALL {
+            if !searching && section != self.settings_section {
+                continue;
+            }
+            for (group, mut settings) in self.settings_groups(section, cx) {
+                if searching {
+                    settings.retain(|setting| setting.matches(&query, section, group));
+                }
+                if settings.is_empty() {
+                    continue;
+                }
+                empty = false;
+                let label = if searching {
+                    format!("{}  /  {group}", section.label())
+                } else {
+                    group.to_string()
+                };
+                content = content.child(
+                    column()
+                        .flex_shrink_0()
+                        .child(
+                            caption(label)
+                                .font_family(self.mono_font)
+                                .text_size(px(13.))
+                                .pb_2()
+                                .border_b_1()
+                                .border_color(rgb(BORDER)),
+                        )
+                        .children(settings.into_iter().map(Setting::render)),
+                );
+            }
+        }
+        if empty {
+            content = content.child(
                 row()
-                    .flex_shrink_0()
                     .justify_between()
-                    .child(title("Workspace settings"))
-                    .child(
-                        button(cx, "Back", Show(Page::Home))
-                            .icon(assets::IconName::ArrowLeft)
-                            .tooltip("Esc")
-                            .disabled(self.pending.is_some()),
-                    ),
-            )
+                    .child(caption("No settings match your search."))
+                    .child(button(
+                        cx,
+                        "Clear search",
+                        SelectSettings(self.settings_section),
+                    )),
+            );
+        }
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.settings_navigation(searching, cx))
             .child(
                 column()
-                    .id("settings-content")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .gap_6()
+                    .items_center()
+                    .px_6()
                     .child(
-                        column()
+                        row()
+                            .w_full()
+                            .max_w(px(CONTENT_WIDTH))
+                            .py_5()
                             .flex_shrink_0()
-                            .gap_3()
-                            .child(self.section("APPEARANCE"))
+                            .justify_between()
+                            .child(title(heading))
                             .child(
-                                row()
-                                    .gap_4()
-                                    .child(
-                                        column()
-                                            .flex_1()
-                                            .gap_1()
-                                            .child("Service density")
-                                            .child(caption(details)),
-                                    )
-                                    .child(button(cx, density, Compact)),
+                                button(cx, "Back", Show(Page::Home))
+                                    .ghost()
+                                    .icon(assets::IconName::ArrowLeft)
+                                    .tooltip("Esc")
+                                    .disabled(self.pending.is_some()),
                             ),
-                    )
-                    .child(self.startup_section(cx))
-                    .child(self.update_section(cx))
-                    .child(
-                        column()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .child(self.section("KEYBOARD SHORTCUTS"))
-                            .children(shortcuts.into_iter().map(|(action, keys)| {
-                                row()
-                                    .justify_between()
-                                    .h(px(26.))
-                                    .child(action)
-                                    .child(caption(keys).font_family(self.mono_font))
-                            })),
                     )
                     .child(
                         column()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .child(self.section("WORKSPACE"))
-                            .children(
-                                [
-                                    ("Log history", "In memory · 1,000 lines or 512 KiB"),
-                                    ("Service startup", "Manual"),
-                                    ("Readiness checks", "Not enabled"),
-                                ]
-                                .into_iter()
-                                .map(|(label, value)| {
-                                    row()
-                                        .justify_between()
-                                        .h(px(26.))
-                                        .child(label)
-                                        .child(caption(value))
-                                }),
-                            ),
+                            .id(format!("settings-{heading}"))
+                            .w_full()
+                            .flex_1()
+                            .items_center()
+                            .overflow_y_scroll()
+                            .child(content.flex_shrink_0()),
                     ),
             )
     }

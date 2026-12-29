@@ -155,6 +155,10 @@ struct ServiceConfig {
     name: String,
     description: Option<String>,
     endpoint: Option<Endpoint>,
+    readiness: Option<String>,
+    profiles: Vec<String>,
+    task: bool,
+    restart_limit: u8,
     program: String,
     args: Vec<String>,
     cwd: Option<String>,
@@ -170,8 +174,8 @@ process handles to the frontend.
 
 The optional service `endpoint` is a host and port (localhost, IPv4 or
 bracketed IPv6; port 1–65535) with optional HTTP, HTTPS or TCP scheme.
-It overrides address detection from output and never changes startup or
-readiness. TCP addresses support copying but not browser navigation.
+It overrides address detection and enables an advisory local port check.
+Only an explicit `readiness` setting gates dependents. TCP addresses support copying but not browser navigation.
 
 ### Path resolution
 
@@ -205,7 +209,13 @@ start before B.
 -   Validate the graph using topological sorting.
 -   Start independent services concurrently in batches of up to four.
 -   A dependent service starts only after all dependencies have
-    successfully reached the MVP's defined `Running` condition.
+    reached the defined `Running` condition and passed any configured
+    readiness check (loopback HTTP(S) 2xx, TCP connect or literal log match).
+-   Profiles select a named subset plus its dependencies. Manual quick
+    tasks cannot join profiles, be dependencies, restart automatically or
+    have readiness probes. Start all skips tasks. Zero exit is success.
+-   Recovery is opt-in (0–10 attempts), with exponential backoff capped
+    at 32 seconds. Stop and shutdown cancel recovery.
 -   If a dependency fails, mark dependent services as blocked/failed
     with a reason; do not spawn them.
 -   Stop in reverse topological order.
@@ -244,7 +254,8 @@ mode with a warning and separate validation.
     configured timeout, then terminate the owned Job Object as a final
     fallback.
 -   Avoid `taskkill /IM` or image-name-based termination.
--   Closing with active services must offer stop-and-exit or cancel.
+-   Closing with active services defaults to confirmation. Users can
+    instead choose tray or stop-and-exit. Exit stops all sessions.
 
 ### State machine
 
@@ -287,8 +298,9 @@ requests carry a session ID, action and optional target. Shutdown stops
 the managed processes before the application exits.
 
 Replies carry `Result<Response>`. Separate channels deliver lifecycle
-transitions and bounded output batches. Discard changes and output from
-other sessions. Clearing visible logs is local to the desktop view.
+transitions, optional usage samples and bounded output batches. Route
+changes only to matching sessions. Render output only for the selected
+session. Keep up to eight independently supervised projects. Clearing visible logs is local to the desktop view.
 
 ## 9. Frontend behavior
 

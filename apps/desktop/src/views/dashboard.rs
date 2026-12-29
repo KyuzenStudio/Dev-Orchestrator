@@ -1,6 +1,13 @@
 use super::*;
+use crate::form::ServiceEdit;
 use orchestrator_app::ServiceInfo;
 use orchestrator_core::State;
+
+fn memory_label(bytes: Option<usize>) -> String {
+    bytes
+        .map(|value| format!("{:.1} MiB", value as f64 / 1048576.))
+        .unwrap_or_else(|| "unavailable".into())
+}
 
 fn runtime_detail(state: &State) -> Option<String> {
     let (Status::Running, Some(pid)) = (state.status, state.pid) else {
@@ -87,6 +94,24 @@ impl Workspace {
         let stopping_all = self.stop_all_total.is_some();
         let stopping = count(Status::Stopping);
         let failed = count(Status::Failed);
+        let errors = self
+            .states
+            .iter()
+            .filter(|state| state.error.is_some())
+            .count();
+        let selected = self
+            .profile
+            .as_ref()
+            .and_then(|profile| board.profiles.get(profile));
+        let can_start = board
+            .services
+            .iter()
+            .zip(&self.states)
+            .any(|(item, state)| {
+                !item.task && !state.active() && selected.is_none_or(|ids| ids.contains(&item.id))
+            });
+        let names = board.profiles.keys().cloned().collect::<Vec<_>>();
+        let weak = cx.weak_entity();
         column()
             .size_full()
             .child(
@@ -131,12 +156,50 @@ impl Workspace {
                                 .ghost()
                                 .disabled(self.locked()),
                             )
-                            .child(
-                                button(cx, "Start all", Control(Action::Start, None))
-                                    .icon(IconName::Play)
-                                    .primary()
-                                    .disabled(busy || running == self.states.len()),
-                            )
+                            .when(!names.is_empty(), |bar| {
+                                bar.child(
+                                    Button::new("run-profile")
+                                        .small()
+                                        .tab_stop(true)
+                                        .label(
+                                            self.profile.clone().unwrap_or("All services".into()),
+                                        )
+                                        .icon(IconName::ChevronDown)
+                                        .disabled(busy)
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let mut menu = menu.item(menu_item(
+                                                weak.clone(),
+                                                "All services",
+                                                Profile(None),
+                                            ));
+                                            for name in &names {
+                                                menu = menu.item(menu_item(
+                                                    weak.clone(),
+                                                    name.clone(),
+                                                    Profile(Some(name.clone())),
+                                                ));
+                                            }
+                                            menu
+                                        }),
+                                )
+                            })
+                            .child(if matches!(self.pending, Some("Starting" | "Restarting")) {
+                                button(cx, "Cancel start", CancelStartup)
+                            } else {
+                                if selected.is_some() {
+                                    action_button(
+                                        cx,
+                                        "start-profile",
+                                        Control(Action::Profile, self.profile.clone()),
+                                    )
+                                    .label("Start")
+                                } else {
+                                    button(cx, "Start all", Control(Action::Start, None))
+                                }
+                                .icon(IconName::Play)
+                                .primary()
+                                .disabled(busy || !can_start)
+                            })
                             .child(
                                 button(cx, "Stop all", Show(Page::Stop))
                                     .icon(IconName::Square)
@@ -147,6 +210,13 @@ impl Workspace {
                         row()
                             .gap_3()
                             .child(self.section_label("SERVICES"))
+                            .when(errors > 0, |row| {
+                                row.child(
+                                    button(cx, format!("Errors ({errors})"), Show(Page::Errors))
+                                        .danger()
+                                        .disabled(busy),
+                                )
+                            })
                             .child(caption(format!("{} total", self.states.len())))
                             .child(if stopping_all {
                                 caption(format!("{running} queued")).text_color(rgb(WARNING))
@@ -166,7 +236,7 @@ impl Workspace {
                             )
                             .child(div().flex_1().h(px(1.)).bg(rgb(BORDER)))
                             .child(
-                                button(cx, "Add Service", AddService)
+                                button(cx, "Add Service", OpenService(ServiceEdit::Add))
                                     .icon(IconName::Plus)
                                     .disabled(self.locked() || board.services.len() >= 64),
                             )
@@ -184,7 +254,19 @@ impl Workspace {
                                 .icon(IconName::Eye)
                                 .disabled(busy),
                             ),
-                    ),
+                    )
+                    .when_some(selected, |header, ids| {
+                        header.child(
+                            caption(format!(
+                                "Start order including dependencies: {}",
+                                ids.join(" → ")
+                            ))
+                            .truncate(),
+                        )
+                    })
+                    .when(self.preferences.resources, |header| {
+                        header.child(caption(self.resource_summary(running)))
+                    }),
             )
             .child(
                 div().flex_1().min_h_0().child(
@@ -205,6 +287,41 @@ impl Workspace {
             )
     }
 
+    fn resource_summary(&self, running: usize) -> String {
+        let samples = self
+            .usage
+            .iter()
+            .zip(&self.states)
+            .filter_map(|(value, state)| {
+                value
+                    .as_ref()
+                    .filter(|usage| Some(usage.pid) == state.pid && state.status == Status::Running)
+            })
+            .collect::<Vec<_>>();
+        if samples.len() != running {
+            return "Sampling running jobs…".into();
+        }
+        let cpu = samples.iter().map(|usage| usage.cpu).sum::<f64>();
+        let memory = samples
+            .iter()
+            .map(|usage| usage.memory)
+            .sum::<Option<usize>>();
+        let now = orchestrator_app::logs::now();
+        let seconds = self
+            .states
+            .iter()
+            .filter(|state| state.status == Status::Running)
+            .filter_map(|state| state.started_at)
+            .map(|started| now.saturating_sub(started) / 1000)
+            .sum::<u64>();
+        format!(
+            "Project CPU {cpu:.1}%  ·  Private memory {}  ·  Combined uptime {}m {}s",
+            memory_label(memory),
+            seconds / 60,
+            seconds % 60
+        )
+    }
+
     fn services(&self, board: &Dashboard, cx: &Context<Self>) -> Stateful<Div> {
         let busy = self.pending.is_some();
         column()
@@ -213,173 +330,255 @@ impl Workspace {
             .pb_4()
             .id("services")
             .overflow_y_scroll()
-            .children(board.services.iter().enumerate().map(|(index, service)| {
-                let state = &self.states[index];
-                let running = state.status == Status::Running;
-                let queued = running && self.stop_all_total.is_some();
-                let tone = match state.status {
-                    Status::Running if queued => WARNING,
-                    Status::Running => SUCCESS,
-                    Status::Failed => ERROR,
-                    Status::Starting | Status::Stopping => WARNING,
-                    _ => MUTED,
-                };
-                let control = |label, icon, action| {
-                    icon_button(
-                        cx,
-                        label,
-                        icon,
-                        format!("{label} {}", service.name),
-                        Control(action, Some(service.id.clone())),
-                    )
-                    .ghost()
-                };
-                let actions = row()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .w(px(120.))
-                    .justify_end()
-                    .when(
-                        matches!(
-                            state.status,
-                            Status::Stopped | Status::Exited | Status::Failed
-                        ),
-                        |bar| {
-                            bar.child(
-                                control("Start", IconName::Play, Action::Start).disabled(busy),
+            .children(
+                [false, true]
+                    .into_iter()
+                    .flat_map(|task| {
+                        board
+                            .services
+                            .iter()
+                            .enumerate()
+                            .filter(move |(_, item)| item.task == task)
+                    })
+                    .map(|(index, service)| {
+                        let state = &self.states[index];
+                        let running = state.status == Status::Running;
+                        let queued = running && self.stop_all_total.is_some();
+                        let tone = match state.status {
+                            Status::Running if queued || state.error.is_some() => WARNING,
+                            Status::Running => SUCCESS,
+                            Status::Failed => ERROR,
+                            Status::Starting | Status::Stopping => WARNING,
+                            _ => MUTED,
+                        };
+                        let control = |label, icon, action| {
+                            icon_button(
+                                cx,
+                                label,
+                                icon,
+                                format!("{label} {}", service.name),
+                                Control(action, Some(service.id.clone())),
                             )
-                        },
-                    )
-                    .when(running && !queued, |bar| {
-                        bar.child(control("Stop", IconName::Square, Action::Stop).disabled(busy))
-                            .child(
-                                control("Restart", IconName::RotateCw, Action::Restart)
-                                    .disabled(busy),
-                            )
-                            .child(div().w(px(1.)).h(px(14.)).bg(rgb(BORDER)))
-                            .child(
-                                icon_button(
-                                    cx,
-                                    "Logs",
-                                    IconName::SquareTerminal,
-                                    format!("Show logs for {}", service.name),
-                                    Logs(Some(service.id.clone())),
-                                )
-                                .ghost()
-                                .when(
-                                    self.console.service.as_ref() == Some(&service.id),
-                                    |button| button.secondary(),
-                                ),
-                            )
-                    });
-                let status = column()
-                    .w(px(144.))
-                    .flex_shrink_0()
-                    .items_end()
-                    .child(
-                        row()
-                            .child(div().size(px(6.)).rounded_md().bg(rgb(tone)))
-                            .child(div().text_size(px(13.)).text_color(rgb(tone)).child(
-                                if queued {
-                                    "Queued to stop".to_owned()
-                                } else {
-                                    format!("{:?}", state.status)
+                            .ghost()
+                        };
+                        let actions = row()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .w(px(120.))
+                            .justify_end()
+                            .when(
+                                state.retry_at.is_none()
+                                    && matches!(
+                                        state.status,
+                                        Status::Stopped | Status::Exited | Status::Failed
+                                    ),
+                                |bar| {
+                                    bar.child(
+                                        control("Start", IconName::Play, Action::Start)
+                                            .disabled(busy),
+                                    )
                                 },
-                            )),
-                    )
-                    .when_some(runtime_detail(state), |area, detail| {
-                        area.child(caption(detail).text_size(px(11.)))
-                    });
-                let dependencies = if service.dependencies.is_empty() {
-                    "Independent".into()
-                } else {
-                    format!("Requires {}", service.dependencies.join(", "))
-                };
-                let paths = format!(
-                    "{} ({})\nProgram: {}\nDirectory: {}",
-                    service.name, service.id, service.program, service.directory
-                );
-                let identity = column()
-                    .flex_1()
-                    .id("service-info")
-                    .tooltip(move |window, cx| Tooltip::new(paths.clone()).build(window, cx))
-                    .child(
-                        row()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(15.))
-                                    .child(service.name.clone()),
                             )
-                            .when(self.compact, |line| {
-                                line.child(
-                                    caption(service.id.clone())
-                                        .font_family(self.mono_font)
-                                        .min_w_0()
-                                        .truncate(),
+                            .when(state.retry_at.is_some(), |bar| {
+                                bar.child(
+                                    control("Stop", IconName::Square, Action::Stop).disabled(busy),
                                 )
                             })
-                            .when(!self.compact && !service.description.is_empty(), |line| {
-                                line.child(
-                                    caption(service.description.clone())
-                                        .flex_1()
-                                        .min_w_0()
+                            .when(running && !queued, |bar| {
+                                bar.child(
+                                    control("Stop", IconName::Square, Action::Stop).disabled(busy),
+                                )
+                                .when(!service.task, |bar| {
+                                    bar.child(
+                                        control("Restart", IconName::RotateCw, Action::Restart)
+                                            .disabled(busy),
+                                    )
+                                })
+                                .child(div().w(px(1.)).h(px(14.)).bg(rgb(BORDER)))
+                                .child(
+                                    icon_button(
+                                        cx,
+                                        "Logs",
+                                        IconName::SquareTerminal,
+                                        format!("Show logs for {}", service.name),
+                                        Logs(Some(service.id.clone())),
+                                    )
+                                    .ghost()
+                                    .when(
+                                        self.console.service.as_ref() == Some(&service.id),
+                                        |button| button.secondary(),
+                                    ),
+                                )
+                            });
+                        let status = column()
+                            .w(px(144.))
+                            .flex_shrink_0()
+                            .items_end()
+                            .child(
+                                row()
+                                    .child(div().size(px(6.)).rounded_md().bg(rgb(tone)))
+                                    .child(div().text_size(px(13.)).text_color(rgb(tone)).child(
+                                        if queued {
+                                            "Queued to stop".to_owned()
+                                        } else if state.retry_at.is_some() {
+                                            "Retry scheduled".into()
+                                        } else if service.task && state.status == Status::Exited {
+                                            "Succeeded".into()
+                                        } else if running
+                                            && state.readiness
+                                                != orchestrator_core::Readiness::Unchecked
+                                        {
+                                            match state.readiness {
+                                                orchestrator_core::Readiness::Ready => {
+                                                    "Running · Ready"
+                                                }
+                                                orchestrator_core::Readiness::TimedOut => {
+                                                    "Running · Timeout"
+                                                }
+                                                _ => "Running · Waiting",
+                                            }
+                                            .into()
+                                        } else {
+                                            format!("{:?}", state.status)
+                                        },
+                                    )),
+                            )
+                            .when_some(runtime_detail(state), |area, detail| {
+                                area.child(caption(detail).text_size(px(11.)))
+                            });
+                        let dependencies = if service.dependencies.is_empty() {
+                            "Independent".into()
+                        } else {
+                            format!("Requires {}", service.dependencies.join(", "))
+                        };
+                        let paths = format!(
+                            "{} ({})\nProgram: {}\nDirectory: {}",
+                            service.name, service.id, service.program, service.directory
+                        );
+                        let identity = column()
+                            .flex_1()
+                            .id("service-info")
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(paths.clone()).build(window, cx)
+                            })
+                            .child(
+                                row()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(15.))
+                                            .child(service.name.clone()),
+                                    )
+                                    .when(self.compact, |line| {
+                                        line.child(
+                                            caption(service.id.clone())
+                                                .font_family(self.mono_font)
+                                                .min_w_0()
+                                                .truncate(),
+                                        )
+                                    })
+                                    .when(
+                                        !self.compact && !service.description.is_empty(),
+                                        |line| {
+                                            line.child(
+                                                caption(service.description.clone())
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate(),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .when(!self.compact, |info| {
+                                info.child(
+                                    caption(service_summary(&board.project.root, service))
+                                        .font_family(self.mono_font)
                                         .truncate(),
                                 )
-                            }),
-                    )
-                    .when(!self.compact, |info| {
-                        info.child(
-                            caption(service_summary(&board.project.root, service))
-                                .font_family(self.mono_font)
-                                .truncate(),
-                        )
-                    });
-                column()
-                    .id(("service", index))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .hover(|style| style.bg(rgb(PANEL)))
-                    .px_2()
-                    .py_2()
-                    .child(
-                        row()
-                            .gap_3()
-                            .child(identity)
-                            .child(
-                                column()
-                                    .w(relative(0.17))
-                                    .child(
-                                        caption(format!("Stage {}", service.level))
-                                            .text_color(rgb(TEXT)),
-                                    )
-                                    .when(!self.compact, |stage| {
-                                        stage.child(
-                                            caption(dependencies.clone())
-                                                .truncate()
-                                                .id("dependencies")
-                                                .tooltip(move |window, cx| {
-                                                    Tooltip::new(dependencies.clone())
-                                                        .build(window, cx)
-                                                }),
-                                        )
-                                    }),
+                            });
+                        column()
+                            .id(("service", index))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .hover(|style| style.bg(rgb(PANEL)))
+                            .px_2()
+                            .py_2()
+                            .when(
+                                service.task
+                                    && board.services.iter().position(|item| item.task)
+                                        == Some(index),
+                                |area| area.child(self.section("QUICK TASKS · MANUAL ONLY")),
                             )
-                            .child(row().w(px(170.)).justify_end().when_some(
-                                service.endpoint.as_ref().or(state.endpoint.as_ref()),
-                                |line, endpoint| {
-                                    line.child(address_controls(endpoint, self.mono_font, cx))
-                                },
-                            ))
-                            .child(status)
-                            .child(actions),
-                    )
-                    .when_some(state.error.as_ref(), |area, error| {
-                        area.child(caption(error.message.clone()).text_color(rgb(ERROR)))
-                    })
-            }))
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .child(identity)
+                                    .child(
+                                        column()
+                                            .w(relative(0.17))
+                                            .child(
+                                                caption(format!("Stage {}", service.level))
+                                                    .text_color(rgb(TEXT)),
+                                            )
+                                            .when(!self.compact, |stage| {
+                                                stage.child(
+                                                    caption(dependencies.clone())
+                                                        .truncate()
+                                                        .id("dependencies")
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(dependencies.clone())
+                                                                .build(window, cx)
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .child(row().w(px(170.)).justify_end().when_some(
+                                        service.endpoint.as_ref().or(state.endpoint.as_ref()),
+                                        |line, endpoint| {
+                                            line.child(address_controls(
+                                                endpoint,
+                                                self.mono_font,
+                                                cx,
+                                            ))
+                                        },
+                                    ))
+                                    .child(status)
+                                    .child(actions),
+                            )
+                            .when(self.preferences.resources && running, |area| {
+                                let seconds = orchestrator_app::logs::now()
+                                    .saturating_sub(state.started_at.unwrap_or_default())
+                                    / 1000;
+                                let usage = self
+                                    .usage
+                                    .get(index)
+                                    .and_then(Option::as_ref)
+                                    .filter(|usage| Some(usage.pid) == state.pid)
+                                    .map(|usage| {
+                                        format!(
+                                            "CPU {:.1}%  ·  Private {}  ·  Peak {:.1} MiB",
+                                            usage.cpu,
+                                            memory_label(usage.memory),
+                                            usage.peak as f64 / 1048576.
+                                        )
+                                    })
+                                    .unwrap_or("Waiting for sample".into());
+                                area.child(
+                                    caption(format!(
+                                        "{usage}  ·  Uptime {}m {}s",
+                                        seconds / 60,
+                                        seconds % 60
+                                    ))
+                                    .font_family(self.mono_font),
+                                )
+                            })
+                            .when_some(state.error.as_ref(), |area, error| {
+                                area.child(caption(error.message.clone()).text_color(rgb(ERROR)))
+                            })
+                    }),
+            )
     }
 }
 

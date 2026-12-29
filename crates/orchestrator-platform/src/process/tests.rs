@@ -121,6 +121,8 @@ fn forced_stop_kills_only_owned_tree() {
     unsafe {
         let descendant = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
         assert!(!descendant.is_null());
+        let (_, peak, current) = tree.usage().unwrap();
+        assert!(peak > 0 && current.unwrap() > 0);
         assert!(tree.stop(Duration::from_millis(50)).unwrap().1);
         assert_eq!(WaitForSingleObject(descendant, 3000), 0);
         CloseHandle(descendant);

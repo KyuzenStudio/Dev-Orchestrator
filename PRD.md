@@ -212,6 +212,11 @@ Rust process manager, TOML project configuration, project-based
 service definitions, integrated log terminal, dependency ordering, and
 manual startup.
 
-**Later candidates:** readiness probes, saved profiles, environment-file
+**v0.2.2:** optional explicit readiness checks, named run profiles, port
+warnings, supervised recovery, Windows tray and notifications, job metrics,
+failure guidance, quick tasks, service detection and presets, keyboard
+commands and simultaneous isolated projects. Initial startup stays manual.
+
+**Later candidates:** environment-file
 support, log export, service groups, global shared services, runtime
 detection, and macOS/Linux support.

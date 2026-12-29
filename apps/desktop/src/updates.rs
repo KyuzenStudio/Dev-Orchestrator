@@ -61,7 +61,7 @@ impl Workspace {
                     }
                 })
             }
-            (Intent::InstallUpdate, Ready(download)) if !self.active() => {
+            (Intent::InstallUpdate, Ready(download)) if !self.any_active() => {
                 self.updates = Installing;
                 self.pending = Some("Installing update");
                 cx.background_spawn(async move {

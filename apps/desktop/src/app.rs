@@ -1,5 +1,6 @@
 use crate::console::Console;
-use crate::form::{FieldAction, ProjectForm};
+use crate::form::{FieldAction, ProjectForm, ServiceEdit};
+use crate::tray::{Tray, TrayAction};
 use crate::updates::Updates;
 use gpui_kit::{
     base::input::{Diagnostic, DiagnosticSeverity, RopeExt},
@@ -9,8 +10,10 @@ use gpui_kit::{
     },
     *,
 };
+use orchestrator_app::projects::CloseMode;
 use orchestrator_app::{
-    Client, Dashboard, Request, Response,
+    Background, Client, Dashboard, Request, Response, Usage,
+    projects::Preferences,
     projects::{Entry, ProjectChange, StartupPage},
 };
 use orchestrator_core::{Action, State, Transition, error::Error};
@@ -25,26 +28,68 @@ pub struct Launch {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Page {
     Home,
+    Palette,
+    Errors,
+    Conflict(Launch, String),
     Add,
     Review(Option<Launch>),
     Remove(usize),
     Settings,
     Editor,
     Stop,
+    Switch {
+        session: u64,
+        root: PathBuf,
+        name: String,
+    },
     Exit,
+}
+
+impl Page {
+    pub fn is_confirmation(&self) -> bool {
+        matches!(
+            self,
+            Self::Stop
+                | Self::Switch { .. }
+                | Self::Exit
+                | Self::Conflict(..)
+                | Self::Palette
+                | Self::Errors
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Services,
+    Shortcuts,
+    Updates,
 }
 
 #[derive(Clone)]
 pub enum Intent {
     Show(Page),
+    SelectSettings(SettingsSection),
     Choose(bool),
     Open(PathBuf),
+    StopAndSwitch,
+    KeepRunning,
+    Detect,
+    Templates,
+    Preset(usize),
+    HideSuggestions,
+    Profile(Option<String>),
+    StartAnyway,
+    CancelStartup,
+    Command(usize),
+    Locate(String, Option<u64>),
+    SetPreferences(Preferences),
     Arrange(PathBuf, ProjectChange),
     Remove(usize),
     Edit,
     ToggleEditor,
-    AddService,
-    EditService(usize),
+    OpenService(ServiceEdit),
     ChangeField(FieldAction),
     CancelService,
     ApplyService,
@@ -75,8 +120,18 @@ pub struct Workspace {
     pub ui_font: &'static str,
     pub mono_font: &'static str,
     pub client: Client,
+    tray: Option<Tray>,
     pub projects: Vec<Entry>,
     pub dashboard: Option<Dashboard>,
+    pub background: Vec<Background>,
+    pub usage: Vec<Option<Usage>>,
+    pub preferences: Preferences,
+    pub settings_section: SettingsSection,
+    pub settings_search: Entity<InputState>,
+    pub profile: Option<String>,
+    pub suggestions: Vec<orchestrator_core::config::Service>,
+    pub palette: Entity<InputState>,
+    pub choice: usize,
     pub states: Vec<State>,
     pub trusted: bool,
     pub page: Page,
@@ -113,21 +168,145 @@ impl Workspace {
                 if self.page == Page::Editor && page == Page::Home {
                     self.close_editor(window, cx);
                 }
+                if self.page == Page::Settings && page == Page::Home {
+                    self.clear_settings_search(window, cx);
+                }
                 self.page = page;
                 self.notice.clear();
                 self.problem = None;
-                if self.page == Page::Stop {
+                if self.page == Page::Palette {
+                    self.choice = 0;
+                    self.palette.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                } else if self.page.is_confirmation() {
                     self.confirmation_focus.focus(window, cx);
                 } else {
                     self.focus.focus(window, cx);
                 }
+            }
+            SelectSettings(section) => {
+                self.settings_section = section;
+                self.clear_settings_search(window, cx);
             }
             Choose(create) => {
                 if !self.locked() {
                     self.choose(create, cx)
                 }
             }
-            Open(path) => self.submit(Request::Open(path), "Opening"),
+            Open(path) => {
+                if self.page != Page::Home || self.pending.is_some() {
+                    return;
+                }
+                if self.active() {
+                    let Some(board) = &self.dashboard else { return };
+                    let Some(target) = self.projects.iter().find(|entry| entry.root == path) else {
+                        return;
+                    };
+                    if path == board.project.root {
+                        return;
+                    }
+                    let page = Page::Switch {
+                        session: board.session,
+                        root: path,
+                        name: target.name.clone(),
+                    };
+                    return self.handle(Show(page), window, cx);
+                }
+                self.submit(Request::Open(path), "Opening");
+            }
+            SetPreferences(settings) => {
+                self.submit(Request::Preferences(settings), "Saving settings")
+            }
+            Profile(name) => self.profile = name,
+            CancelStartup => {
+                self.client.cancel_startup();
+                self.notice = "Cancelling startup…".into();
+            }
+            Command(index) => {
+                if self.page == Page::Palette
+                    && let Some((_, command)) = self.commands(cx).into_iter().nth(index)
+                {
+                    self.handle(Show(Page::Home), window, cx);
+                    self.handle(command, window, cx);
+                }
+            }
+            Locate(id, seq) => {
+                self.handle(Show(Page::Home), window, cx);
+                self.search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.console.service = Some(id);
+                self.console.stream = None;
+                self.console.selected.clear();
+                if let Some(seq) = seq
+                    && let Some(position) = self
+                        .console
+                        .visible("")
+                        .iter()
+                        .position(|row| row.line.seq == seq)
+                {
+                    self.console.follow = false;
+                    self.console.selected.insert(seq);
+                    self.console
+                        .scroll
+                        .scroll_to_item(position, ScrollStrategy::Center);
+                }
+            }
+            Detect => self.submit(Request::Detect, "Looking for services"),
+            Templates => self.suggestions = orchestrator_app::suggestions::templates(),
+            HideSuggestions => self.suggestions.clear(),
+            Preset(index) => {
+                if let Some(service) = self.suggestions.get(index)
+                    && let Some(form) = &mut self.form
+                    && let Err(error) = form.prefill(ServiceEdit::Add, service.clone(), window, cx)
+                {
+                    self.error(error);
+                }
+            }
+            StartAnyway => {
+                if let Page::Conflict(launch, _) = &self.page
+                    && let Some(board) = &self.dashboard
+                    && self.pending.is_none()
+                {
+                    self.submit(
+                        Request::StartAnyway(board.session, launch.action, launch.target.clone()),
+                        "Starting",
+                    );
+                    self.page = Page::Home;
+                    self.focus.focus(window, cx);
+                }
+            }
+            KeepRunning => {
+                if let Page::Switch { session, root, .. } = &self.page
+                    && self.pending.is_none()
+                {
+                    self.submit(
+                        Request::KeepAndSwitch {
+                            session: *session,
+                            root: root.clone(),
+                        },
+                        "Opening",
+                    );
+                    self.page = Page::Home;
+                    self.focus.focus(window, cx);
+                }
+            }
+            StopAndSwitch => {
+                if let Page::Switch { session, root, .. } = &self.page
+                    && self.pending.is_none()
+                {
+                    self.submit(
+                        Request::StopAndSwitch {
+                            session: *session,
+                            root: root.clone(),
+                        },
+                        "Switching projects",
+                    );
+                    self.page = Page::Home;
+                    self.focus.focus(window, cx);
+                }
+            }
             Arrange(path, change) => {
                 if self.page == Page::Home {
                     self.submit(Request::Arrange(path, change), "Updating projects");
@@ -137,15 +316,15 @@ impl Workspace {
                 Request::Remove(self.projects[index].root.clone()),
                 "Removing",
             ),
-            Edit | AddService if self.page == Page::Home => {
+            Edit | OpenService(ServiceEdit::Add) if self.page == Page::Home => {
                 if !self.locked() {
-                    self.add_on_open = matches!(intent, AddService);
+                    self.add_on_open = matches!(intent, OpenService(ServiceEdit::Add));
                     self.submit(Request::Edit, "Opening editor");
                 }
             }
             Edit => return,
-            ToggleEditor | AddService | EditService(_) | ChangeField(_) | CancelService
-            | ApplyService | Validate | Save => {
+            ToggleEditor | OpenService(_) | ChangeField(_) | CancelService | ApplyService
+            | Validate | Save => {
                 if self.page == Page::Editor && self.pending.is_none() {
                     self.problem = None;
                     self.notice.clear();
@@ -169,11 +348,13 @@ impl Workspace {
             }
             Control(action, target) => {
                 if let Some(board) = &self.dashboard {
-                    if !self.trusted && matches!(action, Action::Start | Action::Restart) {
+                    if !self.trusted
+                        && matches!(action, Action::Start | Action::Profile | Action::Restart)
+                    {
                         self.page = Page::Review(Some(Launch { action, target }));
                     } else {
                         let label = match action {
-                            Action::Start => "Starting",
+                            Action::Start | Action::Profile => "Starting",
                             Action::Stop if target.is_none() => {
                                 self.page = Page::Home;
                                 self.focus.focus(window, cx);
@@ -221,7 +402,11 @@ impl Workspace {
                 }
             }
             CopyAddress(address) => {
-                self.notice = format!("Copied {address}");
+                self.notice = if address.contains(" · ") {
+                    "Copied port details".into()
+                } else {
+                    format!("Copied {address}")
+                };
                 cx.write_to_clipboard(ClipboardItem::new_string(address));
             }
             Clear => self.console.clear(),
@@ -230,6 +415,9 @@ impl Workspace {
                     self.console.selected.remove(&seq);
                 }
             }
+            Search if self.page == Page::Settings => self
+                .settings_search
+                .update(cx, |input, cx| input.focus(window, cx)),
             Search => self.search.update(cx, |input, cx| input.focus(window, cx)),
             Compact => self.compact = !self.compact,
             SetStartupPage(page) => {
@@ -245,10 +433,30 @@ impl Workspace {
         cx.notify();
     }
 
+    fn clear_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let welcome = self.dashboard.is_none() && self.pending.is_none();
         let intent = match (stroke.modifiers.control, stroke.key.as_str(), &self.page) {
+            (true, "p", Page::Home) if stroke.modifiers.shift && self.pending.is_none() => {
+                Intent::Show(Page::Palette)
+            }
+            (false, "enter", Page::Palette) => Intent::Command(self.choice),
+            (false, key @ ("up" | "down"), Page::Palette) => {
+                let length = self.commands(cx).len().max(1);
+                self.choice = if key == "down" {
+                    (self.choice + 1) % length
+                } else {
+                    (self.choice + length - 1) % length
+                };
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             (true, "o", Page::Home) if welcome => Intent::Choose(false),
             (true, "n", Page::Home) if welcome => Intent::Choose(true),
             (true, ",", Page::Home) => Intent::Show(Page::Settings),
@@ -263,6 +471,12 @@ impl Workspace {
             (true, "s", Page::Editor) if self.editing_service() => Intent::ApplyService,
             (true, "s", Page::Editor) => Intent::Save,
             (true, "f", Page::Home) if self.dashboard.is_some() => Intent::Search,
+            (true, "f", Page::Settings) => Intent::Search,
+            (false, "escape", Page::Settings)
+                if !self.settings_search.read(cx).value().is_empty() =>
+            {
+                Intent::SelectSettings(self.settings_section)
+            }
             (false, "escape", Page::Exit) => Intent::Show(self.previous.clone()),
             (false, "escape", Page::Editor) if self.editing_service() => Intent::CancelService,
             (false, "escape", Page::Editor) => return,
@@ -276,6 +490,22 @@ impl Workspace {
     pub fn new(client: Client, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let palette = cx.new(|cx| InputState::new(window, cx).placeholder("Search actions…"));
+        cx.subscribe(&palette, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.choice = 0;
+                cx.notify();
+            }
+        })
+        .detach();
+        let settings_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        cx.subscribe(&settings_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search output  Ctrl+F"));
         cx.subscribe(&search, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -298,7 +528,23 @@ impl Workspace {
                 if view.page == Page::Exit {
                     return false;
                 }
-                if view.active() || view.pending.is_some() || view.page == Page::Editor {
+                if view.preferences.close == CloseMode::Tray
+                    && view.tray.as_mut().is_some_and(Tray::hide)
+                {
+                    return false;
+                }
+                if view.preferences.close == CloseMode::Exit
+                    && view.pending.is_none()
+                    && view.page != Page::Editor
+                {
+                    view.submit(Request::Shutdown, "Closing");
+                    cx.notify();
+                    return false;
+                }
+                if matches!(view.pending, Some("Starting" | "Restarting")) {
+                    view.client.cancel_startup();
+                }
+                if view.any_active() || view.pending.is_some() || view.page == Page::Editor {
                     view.previous = view.page.clone();
                     view.page = Page::Exit;
                     view.confirmation_focus.focus(window, cx);
@@ -336,8 +582,18 @@ impl Workspace {
                 .find(available)
                 .unwrap_or("Consolas"),
             client,
+            tray: Tray::attach(window),
             projects: vec![],
             dashboard: None,
+            background: vec![],
+            usage: vec![],
+            preferences: Preferences::default(),
+            settings_section: SettingsSection::General,
+            settings_search,
+            profile: None,
+            suggestions: vec![],
+            palette,
+            choice: 0,
             states: vec![],
             trusted: false,
             page: Page::Home,
@@ -365,19 +621,34 @@ impl Workspace {
     }
 
     pub fn active(&self) -> bool {
-        self.states.iter().any(|state| state.pid.is_some())
+        self.states.iter().any(State::active)
+    }
+    pub fn any_active(&self) -> bool {
+        self.active()
+            || self
+                .background
+                .iter()
+                .any(|project| project.states.iter().any(State::active))
+    }
+    fn stop_count(&self, all_projects: bool) -> usize {
+        let active = self.states.iter().filter(|state| state.active()).count();
+        if !all_projects {
+            return active;
+        }
+        active
+            + self
+                .background
+                .iter()
+                .flat_map(|session| &session.states)
+                .filter(|state| state.active())
+                .count()
     }
     pub fn stop_progress(&self) -> Option<String> {
         let total = self.stop_all_total?;
-        let remaining = self
-            .states
-            .iter()
-            .filter(|state| state.pid.is_some())
-            .count();
-        let label = if self.pending == Some("Closing") {
-            "Closing"
-        } else {
-            "Stopping services"
+        let remaining = self.stop_count(self.pending == Some("Closing"));
+        let label = match self.pending? {
+            "Stopping all services" => "Stopping services",
+            label => label,
         };
         Some(format!("{label} · {remaining} of {total} remaining"))
     }
@@ -393,23 +664,29 @@ impl Workspace {
         }
         self.problem = None;
         self.notice.clear();
-        let stop_all = matches!(request, Request::Control(_, Action::Stop, None))
-            || (matches!(request, Request::Shutdown) && self.active());
+        let stop_all = matches!(
+            request,
+            Request::Control(_, Action::Stop, None) | Request::StopAndSwitch { .. }
+        ) || (matches!(request, Request::Shutdown) && self.any_active());
         match self.client.submit(request) {
             Ok(()) => {
                 self.pending = Some(label);
-                self.stop_all_total = stop_all.then(|| {
-                    self.states
-                        .iter()
-                        .filter(|state| state.pid.is_some())
-                        .count()
-                });
+                self.stop_all_total = stop_all.then(|| self.stop_count(label == "Closing"));
             }
             Err(error) => self.error(error),
         }
     }
 
     fn transition(&mut self, event: Transition) {
+        if let Some(project) = self
+            .background
+            .iter_mut()
+            .find(|other| other.session == event.session)
+            && let Some(state) = project.states.get_mut(event.index)
+        {
+            *state = event.state;
+            return;
+        }
         if let Some(board) = &self.dashboard
             && board.session == event.session
             && let Some(service) = board.services.get(event.index)
@@ -451,14 +728,11 @@ impl Workspace {
                     self.focus.focus(window, cx);
                 }
             }
-            AddService | EditService(_) => {
-                if let Some(form) = &mut self.form {
-                    let index = if let EditService(index) = intent {
-                        Some(index)
-                    } else {
-                        None
-                    };
-                    form.edit(index, window, cx)?;
+            OpenService(mode) => {
+                if let Some(form) = &mut self.form
+                    && form.service.is_none()
+                {
+                    form.edit(mode, window, cx)?;
                 }
             }
             ChangeField(action) => {
@@ -496,6 +770,7 @@ impl Workspace {
 
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
+        self.suggestions.clear();
         self.candidate = None;
         self.analysis = None;
         self.editor_subscription = None;
@@ -537,19 +812,121 @@ impl Workspace {
         }));
     }
 
-    fn set_dashboard(&mut self, board: Dashboard) {
-        self.states = vec![State::default(); board.services.len()];
+    fn set_dashboard(&mut self, mut board: Dashboard) {
+        self.states = std::mem::take(&mut board.states);
+        self.background = std::mem::take(&mut board.background);
+        self.usage.clear();
+        self.profile = None;
         self.trusted = board.project.trusted();
         self.dashboard = Some(board);
         self.console = Console::default();
     }
 
+    fn poll_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tray) = &mut self.tray else {
+            return;
+        };
+        let name = self
+            .dashboard
+            .as_ref()
+            .map_or("Dev Orchestrator", |board| board.project.name.as_str());
+        let running = self
+            .states
+            .iter()
+            .filter(|state| state.status == orchestrator_core::Status::Running)
+            .count();
+        let failed = self
+            .states
+            .iter()
+            .filter(|state| state.error.is_some())
+            .count();
+        let background = self
+            .background
+            .iter()
+            .filter(|project| project.states.iter().any(State::active))
+            .count();
+        let Some(action) = tray.poll(format!(
+            "{name} · {running} running · {failed} failed · {background} background projects"
+        )) else {
+            return;
+        };
+        if action == TrayAction::RestoreIcon {
+            return;
+        }
+        tray.show();
+        window.activate_window();
+        if self.pending.is_some() || matches!(self.updates, Updates::Installing) {
+            return;
+        }
+        if action == TrayAction::Exit && self.page != Page::Exit {
+            self.previous = self.page.clone();
+            self.handle(Intent::Show(Page::Exit), window, cx);
+        } else if self.page == Page::Home && self.dashboard.is_some() {
+            if matches!(action, TrayAction::Start | TrayAction::Restart)
+                && self
+                    .dashboard
+                    .as_ref()
+                    .is_some_and(|board| board.services.iter().all(|service| service.task))
+            {
+                self.notice = "Choose a quick task to run it individually.".into();
+                cx.notify();
+                return;
+            }
+            let intent = match action {
+                TrayAction::Start => Intent::Control(Action::Start, None),
+                TrayAction::Restart => Intent::Control(Action::Restart, None),
+                TrayAction::Stop => Intent::Show(Page::Stop),
+                _ => return,
+            };
+            self.handle(intent, window, cx);
+        } else if self.page == Page::Settings && action == TrayAction::Dashboard {
+            self.handle(Intent::Show(Page::Home), window, cx);
+        }
+    }
+
+    fn notify_failure(&mut self, change: &Transition, window: &Window) {
+        if !self.preferences.notifications || change.state.error.is_none() {
+            return;
+        }
+        let Some(tray) = &mut self.tray else {
+            return;
+        };
+        if window.is_window_active() && !tray.hidden {
+            return;
+        }
+        let source = self
+            .dashboard
+            .as_ref()
+            .filter(|board| board.session == change.session)
+            .and_then(|board| {
+                board
+                    .services
+                    .get(change.index)
+                    .map(|service| (&board.project.name, &service.id))
+            })
+            .or_else(|| {
+                self.background
+                    .iter()
+                    .find(|other| other.session == change.session)
+                    .and_then(|other| other.services.get(change.index).map(|id| (&other.name, id)))
+            });
+        if let Some((project, id)) = source
+            && !tray.notify(&format!(
+                "{project} · {id} failed. Open the dashboard to review the output."
+            ))
+        {
+            self.notice = "Windows could not display the failure notification.".into();
+        }
+    }
+
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_tray(window, cx);
         let mut dirty = self.updates.refresh_progress() && self.page == Page::Settings;
         while let Ok(reply) = self.client.replies.try_recv() {
             dirty = true;
             self.pending = None;
             self.stop_all_total = None;
+            self.client.clear_cancel();
             match reply {
                 Err(error) => {
                     self.candidate = None;
@@ -562,10 +939,12 @@ impl Workspace {
                 Ok(Response::Loaded {
                     projects,
                     startup_page,
+                    preferences,
                     restored,
                 }) => {
                     self.projects = projects;
                     self.startup_page = startup_page;
+                    self.preferences = preferences;
                     match restored {
                         Ok(Some(board)) => self.set_dashboard(board),
                         Ok(None) => {}
@@ -578,6 +957,27 @@ impl Workspace {
                     }
                 }
                 Ok(Response::StartupPageSaved(page)) => self.startup_page = page,
+                Ok(Response::Preferences(settings)) => {
+                    self.preferences = settings;
+                    if self.tray.is_none()
+                        && (settings.close == CloseMode::Tray || settings.notifications)
+                    {
+                        self.problem=Some("Windows tray is unavailable. Closing with active services will ask for confirmation.".into());
+                    }
+                    self.usage.clear();
+                }
+                Ok(Response::Detected(items)) => {
+                    if items.is_empty() {
+                        self.notice="No supported projects found. Choose a template or add a service manually.".into();
+                    }
+                    self.suggestions = items;
+                }
+                Ok(Response::Conflict(action, target, message)) => {
+                    if self.page != Page::Exit {
+                        self.page = Page::Conflict(Launch { action, target }, message);
+                        self.confirmation_focus.focus(window, cx);
+                    }
+                }
                 Ok(Response::Projects(entries)) => {
                     if let Some(board) = &mut self.dashboard
                         && let Some(active) = entries
@@ -610,6 +1010,10 @@ impl Workspace {
                     self.search
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     self.close_editor(window, cx);
+                    if self.page == Page::Exit {
+                        self.previous = Page::Home;
+                        continue;
+                    }
                     self.page = if newly_saved {
                         Page::Review(None)
                     } else {
@@ -636,7 +1040,7 @@ impl Workspace {
                     self.page = Page::Editor;
                     if let Some(form) = &mut self.form {
                         if add {
-                            if let Err(error) = form.edit(None, window, cx) {
+                            if let Err(error) = form.edit(ServiceEdit::Add, window, cx) {
                                 self.error(error);
                             }
                         } else {
@@ -708,7 +1112,19 @@ impl Workspace {
                 }
             }
         }
+        while let Ok((session, usage)) = self.client.usage.try_recv() {
+            if self.preferences.resources
+                && self
+                    .dashboard
+                    .as_ref()
+                    .is_some_and(|board| board.session == session)
+            {
+                self.usage = usage;
+                dirty = true;
+            }
+        }
         while let Ok(change) = self.client.changes.try_recv() {
+            self.notify_failure(&change, window);
             self.transition(change);
             dirty = true;
         }

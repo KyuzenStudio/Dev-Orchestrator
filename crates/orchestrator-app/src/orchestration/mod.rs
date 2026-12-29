@@ -1,4 +1,7 @@
 mod runtime;
+mod supervision;
+use crate::projects::Draft;
+use orchestrator_core::Readiness;
 
 use crate::{
     config::Project,
@@ -9,7 +12,6 @@ use crate::{
 use orchestrator_core::{Action, State, Status, Transition};
 use runtime::Runtime;
 use std::{
-    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -21,6 +23,9 @@ use std::{
 #[derive(Default)]
 pub struct Engine {
     current: Mutex<Option<Arc<Session>>>,
+    background: Mutex<Vec<Arc<Session>>>,
+    pub cancel: Arc<AtomicBool>,
+    pub monitor_usage: AtomicBool,
     gate: Mutex<()>,
     closing: AtomicBool,
     observer: Option<std::sync::mpsc::Sender<Transition>>,
@@ -38,7 +43,7 @@ impl Engine {
         let _guard = self.enter()?;
         if self
             .current()
-            .is_some_and(|session| session.states().iter().any(|state| state.pid.is_some()))
+            .is_some_and(|session| session.states().iter().any(|state| state.active()))
         {
             return Err(Error::state("Stop all services first."));
         }
@@ -49,6 +54,21 @@ impl Engine {
         self.current.lock().unwrap().clone()
     }
 
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        let mut sessions = self.background.lock().unwrap().clone();
+        sessions.extend(self.current());
+        sessions
+    }
+
+    pub fn background(&self, root: &std::path::Path) -> Option<Arc<Session>> {
+        self.background
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.project.root == root)
+            .cloned()
+    }
+
     pub fn busy(&self) -> bool {
         self.gate.try_lock().is_err()
     }
@@ -57,7 +77,7 @@ impl Engine {
         self.busy()
             || self
                 .current()
-                .is_some_and(|session| session.states().iter().any(|state| state.pid.is_some()))
+                .is_some_and(|session| session.states().iter().any(|state| state.active()))
     }
 
     fn enter(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
@@ -71,15 +91,41 @@ impl Engine {
         Ok(guard)
     }
 
+    #[cfg(test)]
     pub fn open(&self, project: Project) -> Result<()> {
+        self.activate(project, None, false)
+    }
+
+    pub fn activate(&self, project: Project, source: Option<Draft>, keep: bool) -> Result<()> {
         let _guard = self.enter()?;
-        if self
-            .current()
-            .is_some_and(|session| session.states().iter().any(|state| state.pid.is_some()))
+        let mut background = self.background.lock().unwrap();
+        let previous = self.current();
+        if let Some(current) = &previous
+            && current.states().iter().any(State::active)
+            && (!keep || current.project.root == project.root)
         {
             return Err(Error::state("Stop all services before switching projects."));
         }
+        let restoring = background
+            .iter()
+            .position(|other| other.project.root == project.root);
+        if keep && restoring.is_none() && background.len() >= 7 {
+            return Err(Error::state(
+                "Up to eight projects can run together. Stop one before switching.",
+            ));
+        }
+        if keep && let Some(previous) = previous {
+            background.push(previous);
+        }
+        if let Some(index) = restoring {
+            let restored = background.swap_remove(index);
+            *restored.output_cursor.lock().unwrap() = 0;
+            *self.current.lock().unwrap() = Some(restored);
+            return Ok(());
+        }
         let mut session = Session::new(project);
+        session.source = source;
+        session.cancel = self.cancel.clone();
         if let Some(observer) = &self.observer {
             for (index, runtime) in session.runtimes.iter_mut().enumerate() {
                 runtime.get_mut().unwrap().observer = Some((session.id, index, observer.clone()));
@@ -106,6 +152,7 @@ impl Engine {
             ));
         }
         let index = target
+            .filter(|_| action != Action::Profile)
             .map(|id| {
                 session
                     .index(id)
@@ -117,7 +164,7 @@ impl Engine {
                 Some(index) => {
                     let id = &session.project.services[index].id;
                     for (service, state) in session.project.services.iter().zip(session.states()) {
-                        if state.pid.is_some() && service.depends_on.contains(id) {
+                        if state.active() && service.depends_on.contains(id) {
                             return Err(Error::state(format!(
                                 "Stop {} before {id}.",
                                 service.name
@@ -132,30 +179,29 @@ impl Engine {
                         return Err(error.clone());
                     }
                 }
-                None if action == Action::Stop => session.stop_all(),
-                None => return Err(Error::state("Choose a service to restart.")),
-            }
-        }
-        if action != Action::Stop {
-            let mut needed = HashSet::new();
-            if let Some(index) = index {
-                needed.insert(index);
-                for &candidate in session.project.levels.iter().rev().flatten() {
-                    if needed.contains(&candidate) {
-                        for dep in &session.project.services[candidate].depends_on {
-                            needed.insert(session.index(dep).unwrap());
-                        }
+                None => {
+                    session.stop_all();
+                    if let Some(error) = session
+                        .states()
+                        .into_iter()
+                        .filter_map(|state| state.error)
+                        .find(|error| error.code == "ProcessCleanupFailed")
+                    {
+                        return Err(error);
                     }
                 }
             }
+        }
+        if action != Action::Stop {
+            let needed = session.project.selection(action, target)?;
             for level in &session.project.levels {
                 for batch in level.chunks(4) {
-                    if self.closing.load(SeqCst) {
+                    if self.closing.load(SeqCst) || self.cancel.load(SeqCst) {
                         return Err(Error::state("Startup cancelled."));
                     }
                     thread::scope(|scope| {
                         for &candidate in batch {
-                            if index.is_none() || needed.contains(&candidate) {
+                            if needed.contains(&candidate) {
                                 let session = &session;
                                 scope.spawn(move || session.start(candidate));
                             }
@@ -169,10 +215,13 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.closing.store(true, SeqCst);
+        self.cancel.store(true, SeqCst);
         let _guard = self.gate.lock().unwrap();
-        if let Some(session) = self.current() {
-            session.stop_all();
-        }
+        thread::scope(|scope| {
+            for session in self.sessions() {
+                scope.spawn(move || session.stop_all());
+            }
+        });
     }
 }
 
@@ -182,7 +231,10 @@ mod tests;
 pub struct Session {
     pub id: u64,
     pub project: Project,
+    pub source: Option<Draft>,
+    cancel: Arc<AtomicBool>,
     pub logs: Arc<Logs>,
+    pub output_cursor: Mutex<u64>,
     pub trusted: AtomicBool,
     runtimes: Vec<Mutex<Runtime>>,
 }
@@ -227,9 +279,21 @@ impl Session {
         Self {
             id: NEXT.fetch_add(1, SeqCst),
             logs: Arc::new(Logs::new(&project)),
+            output_cursor: Mutex::new(0),
             trusted: AtomicBool::new(false),
-            runtimes: project.services.iter().map(|_| Mutex::default()).collect(),
+            runtimes: project
+                .services
+                .iter()
+                .map(|service| {
+                    Mutex::new(Runtime {
+                        limit: service.restart_limit,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
             project,
+            source: None,
+            cancel: Arc::default(),
         }
     }
 
@@ -253,6 +317,13 @@ impl Session {
     }
 
     fn start(&self, index: usize) {
+        self.launch(index, false)
+    }
+
+    fn launch(&self, index: usize, retry: bool) {
+        if self.cancel.load(SeqCst) {
+            return;
+        }
         let service = &self.project.services[index];
         let id = &service.id;
         {
@@ -261,6 +332,11 @@ impl Session {
             if runtime.process.is_some() {
                 return;
             }
+            if !retry {
+                runtime.attempts = 0;
+            }
+            runtime.sample = None;
+            runtime.probe = None;
             runtime.state = State {
                 status: Status::Starting,
                 ..Default::default()
@@ -269,11 +345,16 @@ impl Session {
             for dep in &service.depends_on {
                 let mut dependency = self.runtimes[self.index(dep).unwrap()].lock().unwrap();
                 dependency.refresh(&self.logs, dep);
-                if dependency.state.status != Status::Running {
+                if dependency.state.status != Status::Running
+                    || matches!(
+                        dependency.state.readiness,
+                        Readiness::Waiting | Readiness::TimedOut
+                    )
+                {
                     runtime.failed(
                         Error::new(
                             "DependencyFailed",
-                            format!("Could not start because '{dep}' is not running. Start '{dep}' first, then try again."),
+                            format!("Could not start because '{dep}' is not running or ready. Start '{dep}' first, then try again."),
                         ),
                         &self.logs,
                         id,
@@ -287,7 +368,21 @@ impl Session {
         let service_id = id.clone();
         let discovery = service.endpoint.is_none().then(Arc::default);
         let reader = discovery.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let signal = seen.clone();
+        let pattern = service
+            .readiness
+            .as_deref()
+            .and_then(|check| check.strip_prefix("log:"))
+            .map(str::to_owned);
         let result = Process::start(service, move |stream, text| {
+            if stream != Stream::System
+                && pattern
+                    .as_ref()
+                    .is_some_and(|pattern| crate::logs::strip_ansi(text).contains(pattern))
+            {
+                signal.store(true, SeqCst);
+            }
             logs.record(&service_id, stream, text, reader.as_deref())
         });
         let mut runtime = self.runtimes[index].lock().unwrap();
@@ -301,9 +396,17 @@ impl Session {
                 runtime.refresh(&self.logs, id);
                 if runtime.process.is_some() {
                     runtime.state.status = Status::Running;
+                    runtime.probe = service.readiness.as_ref().map(|_| seen.clone());
+                    if service.readiness.is_some() {
+                        runtime.state.readiness = Readiness::Waiting;
+                    }
                     runtime.publish();
                     self.logs
                         .push(id, Stream::System, &format!("Running · PID {pid}"));
+                    drop(runtime);
+                    if !retry && let Some(check) = &service.readiness {
+                        self.wait_ready(index, check, &seen, true);
+                    }
                 }
             }
             Err(error) => {
@@ -336,9 +439,16 @@ impl Session {
         let mut process = {
             let mut runtime = self.runtimes[index].lock().unwrap();
             runtime.refresh(&self.logs, id);
+            if runtime.state.retry_at.take().is_some() {
+                runtime.state = State::default();
+                runtime.publish();
+                self.logs
+                    .push(id, Stream::System, "Automatic restart cancelled.");
+            }
             let Some(process) = runtime.process.take() else {
                 return;
             };
+            runtime.probe = None;
             runtime.state.status = Status::Stopping;
             runtime.state.endpoint = None;
             runtime.discovery = None;

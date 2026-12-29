@@ -1,6 +1,24 @@
 # Changelog
 
-## v0.2.1 — Unreleased
+## v0.2.2 — Unreleased
+
+### Added
+
+- Duplicate a service in Configure, review its settings and add it to the draft with a unique ID. The original service stays unchanged.
+- Select another project while services are running and confirm Stop & Switch. The app checks the destination before stopping the current services and opens the new dashboard without starting anything.
+- Keep up to eight projects running with independent trust, processes, logs and controls. Exit stops every session.
+- Select named run profiles with a dependency preview. Configure optional loopback HTTP(S), TCP or log readiness checks and bounded automatic retries.
+- Review occupied TCP ports with owner PIDs before launch. Copy details, cancel or continue without terminating the listener.
+- Set a close policy, control the active dashboard from the Windows tray and opt into background failure notifications.
+- Monitor job CPU, current private memory, peak committed memory and uptime. Open the error center for suggestions and links to output.
+- Add manual quick tasks, review detected service suggestions or use editable stack templates.
+- Search actions with Ctrl+Shift+P on Welcome and the dashboard.
+
+### Changed
+
+- Workspace settings now groups options by category, with searchable rows, clearer descriptions, switches and dropdowns. Press Ctrl+F to search across categories.
+
+## v0.2.1 — 2026-12-29
 
 ### Added
 

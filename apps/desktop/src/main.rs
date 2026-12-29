@@ -4,6 +4,7 @@ mod console;
 mod form;
 #[cfg(test)]
 mod tests;
+mod tray;
 mod updates;
 mod views;
 

@@ -84,6 +84,13 @@ pub struct Service {
     pub id: String,
     pub name: String,
     pub endpoint: Option<crate::Endpoint>,
+    pub readiness: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    #[serde(default)]
+    pub task: bool,
+    #[serde(default)]
+    pub restart_limit: u8,
     pub description: Option<String>,
     pub program: String,
     #[serde(default)]
@@ -97,6 +104,7 @@ pub struct Service {
     pub shutdown_timeout_ms: Option<u64>,
 }
 
+#[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
     pub name: String,
@@ -124,8 +132,88 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
+pub fn local_addresses(address: &str) -> Vec<std::net::SocketAddr> {
+    if let Some(port) = address
+        .strip_prefix("localhost:")
+        .and_then(|value| value.parse::<u16>().ok())
+    {
+        return vec![
+            (std::net::Ipv4Addr::LOCALHOST, port).into(),
+            (std::net::Ipv6Addr::LOCALHOST, port).into(),
+        ];
+    }
+    address
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback())
+        .into_iter()
+        .collect()
+}
+
+pub fn probe_address(check: &str) -> Option<&str> {
+    let (kind, rest) = check.split_once("://")?;
+    let address = rest.split('/').next()?;
+    let endpoint = crate::Endpoint::parse(address)?;
+    (matches!(kind, "tcp" | "http" | "https")
+        && (kind != "tcp" || rest == address)
+        && !rest.contains(['@', '\\', '?', '#'])
+        && !rest.chars().any(char::is_whitespace)
+        && address == endpoint.address()
+        && !local_addresses(address).is_empty())
+    .then_some(address)
+}
+
 impl Service {
     fn validate(&mut self, root: &Path, mut report: impl FnMut(&'static str, Error)) {
+        let mut names = HashSet::new();
+        if self.profiles.len() > 32
+            || self.profiles.iter().any(|name| {
+                name.is_empty()
+                    || name.len() > 64
+                    || name.trim() != name
+                    || name.contains(',')
+                    || name.chars().any(char::is_control)
+                    || !names.insert(name)
+            })
+        {
+            report(
+                "profiles",
+                Error::invalid(
+                    "Enter up to 32 distinct profile names, each 1–64 bytes, without commas or surrounding spaces.",
+                ),
+            );
+        }
+        if self.restart_limit > 10 {
+            report(
+                "restart_limit",
+                Error::invalid("Choose 0–10 restart attempts. Use 0 to disable recovery."),
+            );
+        }
+        if self.task
+            && (self.restart_limit != 0 || self.readiness.is_some() || !self.profiles.is_empty())
+        {
+            report(
+                "task",
+                Error::invalid(
+                    "Quick tasks run manually. Remove profiles, readiness checks and automatic retries.",
+                ),
+            );
+        }
+        if let Some(check) = &self.readiness
+            && (check.len() > 512
+                || check.chars().any(char::is_control)
+                || (probe_address(check).is_none()
+                    && !check
+                        .strip_prefix("log:")
+                        .is_some_and(|text| !text.trim().is_empty())))
+        {
+            report(
+                "readiness",
+                Error::invalid(
+                    "Use a local check such as http://localhost:3000/health, tcp://127.0.0.1:6379 or log:Listening.",
+                ),
+            );
+        }
         if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
             report(
                 "name",
@@ -242,6 +330,38 @@ impl Service {
 }
 
 impl Project {
+    pub fn selection(&self, action: crate::Action, target: Option<&str>) -> Result<HashSet<usize>> {
+        let mut selected = self
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, service)| match (action, target) {
+                (crate::Action::Profile, Some(name)) => {
+                    service.profiles.iter().any(|profile| profile == name)
+                }
+                (crate::Action::Profile, None) => false,
+                (_, Some(id)) => service.id == id,
+                (_, None) => !service.task,
+            })
+            .map(|(index, _)| index)
+            .collect::<HashSet<_>>();
+        if selected.is_empty() {
+            return Err(Error::state("Choose an existing service or run profile."));
+        }
+        for &index in self.levels.iter().rev().flatten() {
+            if selected.contains(&index) {
+                for dep in &self.services[index].depends_on {
+                    selected.insert(
+                        self.services
+                            .iter()
+                            .position(|item| item.id == *dep)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        Ok(selected)
+    }
     pub fn load(path: &Path) -> Result<Self> {
         let (root, text) = Self::read(path)?;
         Self::parse(root, &text)
@@ -363,6 +483,15 @@ impl Project {
                     };
                     format!(
                         "Service '{}': depends_on lists {missing}. Check the spelling or add the missing service.",
+                        service.id
+                    )
+                } else if config
+                    .services
+                    .iter()
+                    .any(|candidate| candidate.task && candidate.id == *dep)
+                {
+                    format!(
+                        "Service '{}': '{dep}' is a quick task, not a long-running dependency.",
                         service.id
                     )
                 } else if !seen.insert(dep) {

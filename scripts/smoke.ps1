@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Archive)
+param([Parameter(Mandatory)][string]$Archive, [switch]$CheckTray)
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path ([IO.Path]::GetTempPath()) ("DevOrchestrator-" + [guid]::NewGuid())
 Expand-Archive -LiteralPath $Archive -DestinationPath $folder
@@ -16,6 +16,11 @@ public static class OrchestratorWindow {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr handle, int mode);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
+    public static IntPtr Dashboard;
+    public static bool Hide() => ShowWindowAsync(Dashboard, 0);
+    public static bool TrayClick() => PostMessage(Dashboard, 0x8342, new IntPtr(1), new IntPtr(0x202));
     public static bool Find(uint thread, bool close, bool requireMaximized) {
         bool found = false;
         EnumThreadWindows(thread, (handle, state) => {
@@ -23,6 +28,7 @@ public static class OrchestratorWindow {
             GetWindowText(handle, name, 256);
             if (name.ToString() != "Dev Orchestrator") return true;
             if (requireMaximized && !IsZoomed(handle)) return true;
+            Dashboard = handle;
             found = !close || PostMessage(handle, 16, IntPtr.Zero, IntPtr.Zero);
             return false;
         }, IntPtr.Zero);
@@ -64,6 +70,19 @@ try {
     if ($modules -match 'WebView2|node\.dll|bun\.dll') { throw 'Unexpected rendering dependency.' }
     if ($modules -notcontains 'd3d11.dll') { throw 'Direct3D not loaded.' }
     Write-Output "Native window opened maximized from $folder with isolated LOCALAPPDATA and system PATH."
+    if ($CheckTray) {
+        $dashboard = [OrchestratorWindow]::Dashboard
+        if (![OrchestratorWindow]::Hide()) { throw 'Could not hide the smoke test window.' }
+        Start-Sleep -Milliseconds 400
+        if ([OrchestratorWindow]::IsWindowVisible($dashboard)) { throw 'Test window is still visible.' }
+        if (![OrchestratorWindow]::TrayClick()) { throw 'Could not post the tray callback.' }
+        $timeout = [DateTime]::UtcNow.AddSeconds(5)
+        while (![OrchestratorWindow]::IsWindowVisible($dashboard)) {
+            if ($app.HasExited -or [DateTime]::UtcNow -gt $timeout) { throw 'Tray callback did not restore the window.' }
+            Start-Sleep -Milliseconds 100
+        }
+        Write-Output 'Simulated tray click restored the hidden dashboard.'
+    }
 } finally {
     if (!$app.HasExited) {
         $null = Find-Window $true
