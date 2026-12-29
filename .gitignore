@@ -3,6 +3,7 @@ logs
 *.log
 
 /target/
+/ROADMAP.md
 *.local
 
 # Editor directories and files

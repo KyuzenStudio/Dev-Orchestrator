@@ -1,8 +1,38 @@
 use super::*;
 use crate::updates::Updates;
+use orchestrator_app::projects::StartupPage;
 use orchestrator_app::update::{REPOSITORY, VERSION};
 
 impl Workspace {
+    fn startup_section(&self, cx: &Context<Self>) -> Div {
+        let choices = [
+            (StartupPage::Welcome, "Welcome"),
+            (StartupPage::LastProject, "Last project"),
+        ];
+        column()
+            .flex_shrink_0()
+            .gap_3()
+            .child(self.section("STARTUP"))
+            .child(
+                row()
+                    .gap_4()
+                    .child(
+                        column()
+                            .flex_1()
+                            .gap_1()
+                            .child("When Dev Orchestrator opens")
+                            .child(caption("Services always start manually.")),
+                    )
+                    .child(row().children(choices.into_iter().map(|(page, label)| {
+                        button(cx, label, SetStartupPage(page))
+                            .when(self.startup_page == page, |button| {
+                                button.primary().icon(IconName::Check)
+                            })
+                            .disabled(self.pending.is_some())
+                    }))),
+            )
+    }
+
     fn update_section(&self, cx: &Context<Self>) -> Div {
         use Updates::*;
         let status = match &self.updates {
@@ -149,6 +179,7 @@ impl Workspace {
                                     .child(button(cx, density, Compact)),
                             ),
                     )
+                    .child(self.startup_section(cx))
                     .child(self.update_section(cx))
                     .child(
                         column()

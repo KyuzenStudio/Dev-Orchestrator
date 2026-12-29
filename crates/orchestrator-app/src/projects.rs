@@ -49,8 +49,20 @@ fn fingerprint(project: &Project, text: &str) -> String {
     digest
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupPage {
+    #[default]
+    Welcome,
+    LastProject,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Registry {
+    #[serde(default)]
+    pub startup_page: StartupPage,
+    #[serde(default)]
+    last_project: Option<PathBuf>,
     pub projects: Vec<Entry>,
     #[serde(skip)]
     file: PathBuf,
@@ -111,6 +123,21 @@ impl Registry {
         Ok(registry)
     }
 
+    pub fn startup_project(&self) -> Option<PathBuf> {
+        if self.startup_page == StartupPage::Welcome {
+            return None;
+        }
+        let root = self.last_project.as_ref()?;
+        self.projects
+            .iter()
+            .find(|entry| entry.root == *root)
+            .map(|entry| entry.root.clone())
+    }
+
+    pub fn set_startup_page(&mut self, page: StartupPage) -> Result<()> {
+        self.persist(self.projects.clone(), page, self.last_project.clone())
+    }
+
     pub fn register(&mut self, project: &Project, text: &str, approve: bool) -> Result<Entry> {
         let digest = fingerprint(project, text);
         let existing = self
@@ -132,14 +159,15 @@ impl Registry {
             let first_unpinned = projects.partition_point(|item| item.pinned);
             projects.insert(first_unpinned, entry.clone());
         }
-        self.persist(projects)?;
+        self.persist(projects, self.startup_page, Some(project.root.clone()))?;
         Ok(entry)
     }
 
     pub fn remove(&mut self, root: &Path) -> Result<()> {
         let mut projects = self.projects.clone();
         projects.retain(|entry| entry.root != root);
-        self.persist(projects)
+        let last = self.last_project.clone().filter(|path| path != root);
+        self.persist(projects, self.startup_page, last)
     }
 
     pub fn arrange(&mut self, root: &Path, change: ProjectChange) -> Result<()> {
@@ -171,20 +199,33 @@ impl Registry {
             }
         };
         projects.insert(destination, entry);
-        self.persist(projects)
+        self.persist(projects, self.startup_page, self.last_project.clone())
     }
 
-    fn persist(&mut self, projects: Vec<Entry>) -> Result<()> {
-        if projects == self.projects {
+    fn persist(
+        &mut self,
+        projects: Vec<Entry>,
+        startup_page: StartupPage,
+        last_project: Option<PathBuf>,
+    ) -> Result<()> {
+        if projects == self.projects
+            && startup_page == self.startup_page
+            && last_project == self.last_project
+        {
             return Ok(());
         }
-        let text = toml::to_string(&Self {
-            projects: projects.clone(),
+        let next = Self {
+            projects,
+            startup_page,
+            last_project,
             ..Self::default()
-        })
-        .map_err(|_| Error::invalid("Project path must be Unicode."))?;
+        };
+        let text =
+            toml::to_string(&next).map_err(|_| Error::invalid("Project path must be Unicode."))?;
         replace(&self.file, self.previous.as_deref(), &text)?;
-        self.projects = projects;
+        self.projects = next.projects;
+        self.startup_page = next.startup_page;
+        self.last_project = next.last_project;
         self.previous = Some(text);
         Ok(())
     }

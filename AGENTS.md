@@ -50,6 +50,12 @@ Identify the smallest vertical slice that can be completed safely. 4.
 State assumptions and any specification gaps before changing
 architecture.
 
+Update the root `CHANGELOG.md` in the same change whenever a user-facing
+feature is added, changed or removed, or a bug is fixed. Write concise
+English entries under Added, Changed, Removed or Fixed in the newest
+unreleased version, newest version first. Preserve released history and
+only add a release date when the version is published.
+
 While implementing: - Make focused changes; avoid unrelated refactors. -
 Keep Rust modules organized by responsibility. - Prefer explicit types
 and enums over stringly typed state. - Keep lifecycle transitions

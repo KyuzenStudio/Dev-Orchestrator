@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use orchestrator_app::{
     Client, Dashboard, Request, Response,
-    projects::{Entry, ProjectChange},
+    projects::{Entry, ProjectChange, StartupPage},
 };
 use orchestrator_core::{Action, State, Transition, error::Error};
 use std::{path::PathBuf, time::Duration};
@@ -63,6 +63,7 @@ pub enum Intent {
     Select(u64),
     Search,
     Compact,
+    SetStartupPage(StartupPage),
     CheckUpdates,
     DownloadUpdate,
     InstallUpdate,
@@ -94,8 +95,10 @@ pub struct Workspace {
     pub console: Console,
     pub split: Entity<ResizableState>,
     pub compact: bool,
+    pub startup_page: StartupPage,
     pub updates: Updates,
     pub focus: FocusHandle,
+    pub confirmation_focus: FocusHandle,
     pub previous: Page,
 }
 
@@ -113,7 +116,11 @@ impl Workspace {
                 self.page = page;
                 self.notice.clear();
                 self.problem = None;
-                self.focus.focus(window, cx);
+                if self.page == Page::Stop {
+                    self.confirmation_focus.focus(window, cx);
+                } else {
+                    self.focus.focus(window, cx);
+                }
             }
             Choose(create) => {
                 if !self.locked() {
@@ -180,7 +187,15 @@ impl Workspace {
                     }
                 }
             }
-            Quit => self.submit(Request::Shutdown, "Closing"),
+            Quit => {
+                if self.page == Page::Exit && self.pending.is_none() {
+                    self.submit(Request::Shutdown, "Closing");
+                    if self.pending.is_some() {
+                        self.page = Page::Home;
+                        self.focus.focus(window, cx);
+                    }
+                }
+            }
             Logs(service) => {
                 self.console.service = service;
                 self.console.selected.clear();
@@ -217,6 +232,11 @@ impl Workspace {
             }
             Search => self.search.update(cx, |input, cx| input.focus(window, cx)),
             Compact => self.compact = !self.compact,
+            SetStartupPage(page) => {
+                if self.page == Page::Settings && self.startup_page != page {
+                    self.submit(Request::SetStartupPage(page), "Saving startup preference");
+                }
+            }
             CheckUpdates | DownloadUpdate | InstallUpdate | DiscardUpdate => {
                 self.update_app(intent, cx)
             }
@@ -270,7 +290,7 @@ impl Workspace {
                 .line_number(true)
         });
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |view, cx| {
                 if view.pending == Some("Closing") || matches!(view.updates, Updates::Installing) {
                     return false;
@@ -281,6 +301,7 @@ impl Workspace {
                 if view.active() || view.pending.is_some() || view.page == Page::Editor {
                     view.previous = view.page.clone();
                     view.page = Page::Exit;
+                    view.confirmation_focus.focus(window, cx);
                     cx.notify();
                     false
                 } else {
@@ -335,8 +356,10 @@ impl Workspace {
             console: Console::default(),
             split: cx.new(|_| ResizableState::default()),
             compact: false,
+            startup_page: StartupPage::default(),
             updates: Updates::Idle,
             focus,
+            confirmation_focus: cx.focus_handle(),
             previous: Page::Home,
         }
     }
@@ -351,9 +374,12 @@ impl Workspace {
             .iter()
             .filter(|state| state.pid.is_some())
             .count();
-        Some(format!(
-            "Stopping services · {remaining} of {total} remaining"
-        ))
+        let label = if self.pending == Some("Closing") {
+            "Closing"
+        } else {
+            "Stopping services"
+        };
+        Some(format!("{label} · {remaining} of {total} remaining"))
     }
     pub fn locked(&self) -> bool {
         self.active() || self.pending.is_some()
@@ -367,7 +393,8 @@ impl Workspace {
         }
         self.problem = None;
         self.notice.clear();
-        let stop_all = matches!(request, Request::Control(_, Action::Stop, None));
+        let stop_all = matches!(request, Request::Control(_, Action::Stop, None))
+            || (matches!(request, Request::Shutdown) && self.active());
         match self.client.submit(request) {
             Ok(()) => {
                 self.pending = Some(label);
@@ -510,6 +537,13 @@ impl Workspace {
         }));
     }
 
+    fn set_dashboard(&mut self, board: Dashboard) {
+        self.states = vec![State::default(); board.services.len()];
+        self.trusted = board.project.trusted();
+        self.dashboard = Some(board);
+        self.console = Console::default();
+    }
+
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut dirty = self.updates.refresh_progress() && self.page == Page::Settings;
         while let Ok(reply) = self.client.replies.try_recv() {
@@ -525,6 +559,25 @@ impl Workspace {
                     }
                     self.error(error);
                 }
+                Ok(Response::Loaded {
+                    projects,
+                    startup_page,
+                    restored,
+                }) => {
+                    self.projects = projects;
+                    self.startup_page = startup_page;
+                    match restored {
+                        Ok(Some(board)) => self.set_dashboard(board),
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.problem = Some(format!(
+                                "Could not reopen the last project. {}",
+                                error.message
+                            ));
+                        }
+                    }
+                }
+                Ok(Response::StartupPageSaved(page)) => self.startup_page = page,
                 Ok(Response::Projects(entries)) => {
                     if let Some(board) = &mut self.dashboard
                         && let Some(active) = entries
@@ -546,17 +599,14 @@ impl Workspace {
                     }
                 }
                 Ok(Response::Opened(board, entries)) => {
-                    self.states = vec![State::default(); board.services.len()];
-                    self.trusted = board.project.trusted();
                     let newly_saved = self.page == Page::Editor
-                        && !self.trusted
+                        && !board.project.trusted()
                         && !self
                             .projects
                             .iter()
                             .any(|entry| entry.root == board.project.root);
                     self.projects = entries;
-                    self.dashboard = Some(board);
-                    self.console = Console::default();
+                    self.set_dashboard(board);
                     self.search
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     self.close_editor(window, cx);

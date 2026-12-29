@@ -12,6 +12,7 @@ use crate::{
     console::*,
 };
 use gpui_kit::{
+    base::FocusTrapElement,
     component::{
         Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
@@ -145,19 +146,50 @@ fn menu_item(
     })
 }
 
+fn modal(focus: &FocusHandle, content: Div) -> impl IntoElement + use<> {
+    column()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(rgba(0x00000033))
+        .items_center()
+        .justify_center()
+        .child(
+            content
+                .id("modal-panel")
+                .test_support()
+                .w(relative(0.9))
+                .max_w(px(460.))
+                .p_5()
+                .gap_3()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(0x39424e))
+                .shadow_lg()
+                .rounded_lg(),
+        )
+        .focus_trap("modal-overlay", focus)
+}
+
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = match self.page {
-            Page::Home => self
+        let confirming = matches!(self.page, Page::Stop | Page::Exit);
+        let background = match self.page {
+            Page::Exit => &self.previous,
+            _ => &self.page,
+        };
+        let page = match background {
+            Page::Editor => self.editor_view(cx),
+            Page::Settings => self.settings_view(cx),
+            Page::Add | Page::Review(_) | Page::Remove(_) if !confirming => self.dialog(cx),
+            _ => self
                 .dashboard
                 .as_ref()
                 .map_or_else(|| self.welcome(cx), |board| self.dashboard_view(board, cx)),
-            Page::Editor => self.editor_view(cx),
-            Page::Settings => self.settings_view(cx),
-            _ => self.dialog(cx),
         };
         column()
             .size_full()
+            .relative()
             .bg(rgb(BASE))
             .text_color(rgb(TEXT))
             .text_sm()
@@ -189,7 +221,7 @@ impl Render for Workspace {
                     ),
             )
             .when(
-                self.dashboard.is_some() || self.page == Page::Editor,
+                self.dashboard.is_some() || *background == Page::Editor,
                 |shell| {
                     shell.child(
                         row()
@@ -219,6 +251,9 @@ impl Render for Workspace {
                     )
                 },
             )
+            .when(confirming, |shell| {
+                shell.child(modal(&self.confirmation_focus, self.confirmation(cx)))
+            })
     }
 }
 
@@ -555,18 +590,36 @@ impl Workspace {
             })
     }
 
+    fn confirmation(&self, cx: &Context<Self>) -> Div {
+        let busy = self.pending.is_some();
+        let (heading, message, back, confirm) = if self.page == Page::Exit {
+            (
+                "Close Dev Orchestrator?",
+                "Stop all managed processes and discard any unsaved edits?",
+                self.previous.clone(),
+                button(cx, "Stop and exit", Quit),
+            )
+        } else {
+            (
+                "Stop all services?",
+                "Services stop before their dependencies. After the timeout, remaining processes and their children are stopped by force.",
+                Page::Home,
+                action_button(cx, "confirm-stop-all", Control(Action::Stop, None))
+                    .label("Stop all"),
+            )
+        };
+        column().child(title(heading)).child(message).child(
+            row()
+                .mt_1()
+                .justify_end()
+                .child(button(cx, "Back", Show(back)).disabled(busy))
+                .child(confirm.danger().disabled(busy)),
+        )
+    }
+
     fn dialog(&self, cx: &Context<Self>) -> Div {
         let busy = self.pending.is_some();
-        let back = button(
-            cx,
-            "Back",
-            Show(if self.page == Page::Exit {
-                self.previous.clone()
-            } else {
-                Page::Home
-            }),
-        )
-        .disabled(busy);
+        let back = button(cx, "Back", Show(Page::Home)).disabled(busy);
         let panel = column()
             .w(relative(0.9))
             .max_w(px(790.))
@@ -577,17 +630,36 @@ impl Workspace {
             .border_color(rgb(BORDER))
             .p_6()
             .gap_4();
-        let content=match self.page {
-            Page::Add=>panel.child(title("Add project")).child("Choose a folder. New configurations never overwrite existing files.")
-                .child(row().child(back).child(button(cx,"New configuration",Choose(true)).disabled(busy)).child(button(cx,"Open existing",Choose(false)).primary().disabled(busy))),
-            Page::Review(ref launch)=>{
-                let board=self.dashboard.as_ref().unwrap();
+        let content = match self.page {
+            Page::Add => panel
+                .child(title("Add project"))
+                .child("Choose a folder. New configurations never overwrite existing files.")
+                .child(
+                    row()
+                        .child(back)
+                        .child(button(cx, "New configuration", Choose(true)).disabled(busy))
+                        .child(
+                            button(cx, "Open existing", Choose(false))
+                                .primary()
+                                .disabled(busy),
+                        ),
+                ),
+            Page::Review(ref launch) => {
+                let board = self.dashboard.as_ref().unwrap();
                 let label = match launch {
-                    Some(Launch { action: Action::Restart, .. }) => "Trust & restart service",
-                    Some(Launch { target: Some(_), .. }) => "Trust & start service",
+                    Some(Launch {
+                        action: Action::Restart,
+                        ..
+                    }) => "Trust & restart service",
+                    Some(Launch {
+                        target: Some(_), ..
+                    }) => "Trust & start service",
                     _ => "Trust & start all",
                 };
-                let run = launch.clone().unwrap_or(Launch { action: Action::Start, target: None });
+                let run = launch.clone().unwrap_or(Launch {
+                    action: Action::Start,
+                    target: None,
+                });
                 panel.child(title(format!("Review  /  {}",board.project.name)))
                     .child(caption(board.project.root.display().to_string()))
                     .child(div().text_color(rgb(WARNING)).child("Programs run with your Windows permissions. Trust covers all services in this folder and is remembered until the configuration changes."))
@@ -603,13 +675,17 @@ impl Workspace {
                         .when(launch.is_none(), |actions| actions.child(button(cx, "Trust only", Approve(None)).disabled(busy)))
                         .child(button(cx,label,Approve(Some(run))).primary().disabled(busy))))
             }
-            Page::Remove(index)=>panel.child(title(format!("Remove {}?",self.projects[index].name))).child("Only the project listing will be removed. Project files stay on disk.")
-                .child(row().child(back).child(button(cx,"Remove project",Remove(index)).danger().disabled(busy))),
-            Page::Stop=>panel.child(title("Stop all services?" )).child("Independent services stop together. Each dependency waits for the services that use it. After the timeout, remaining processes and their owned children are terminated.")
-                .child(row().child(back).child(button(cx,"Stop all",Control(Action::Stop,None)).danger().disabled(busy))),
-            Page::Exit=>panel.child(title("Close Dev Orchestrator?")).child("Stop all managed processes and discard any unsaved edits?")
-                .child(row().child(back).child(button(cx,"Stop and exit",Quit).danger().disabled(busy))),
-            _=>unreachable!(),
+            Page::Remove(index) => panel
+                .child(title(format!("Remove {}?", self.projects[index].name)))
+                .child("Only the project listing will be removed. Project files stay on disk.")
+                .child(
+                    row().child(back).child(
+                        button(cx, "Remove project", Remove(index))
+                            .danger()
+                            .disabled(busy),
+                    ),
+                ),
+            _ => unreachable!(),
         };
         column()
             .flex_1()

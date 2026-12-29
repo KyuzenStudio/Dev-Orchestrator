@@ -2,7 +2,7 @@ use crate::{
     error::{Error, Result},
     logs::Line,
     orchestration::Engine,
-    projects::{Draft, Entry, ProjectChange, Registry},
+    projects::{Draft, Entry, ProjectChange, Registry, StartupPage},
 };
 use orchestrator_core::{Action, Transition, config::Project};
 use std::{
@@ -16,6 +16,7 @@ use std::{
 };
 
 pub enum Request {
+    SetStartupPage(StartupPage),
     Open(PathBuf),
     Create(PathBuf),
     Remove(PathBuf),
@@ -48,6 +49,12 @@ pub struct Dashboard {
 }
 
 pub enum Response {
+    Loaded {
+        projects: Vec<Entry>,
+        startup_page: StartupPage,
+        restored: Result<Option<Dashboard>>,
+    },
+    StartupPageSaved(StartupPage),
     Projects(Vec<Entry>),
     Opened(Dashboard, Vec<Entry>),
     Removed(Vec<Entry>, bool),
@@ -90,10 +97,7 @@ impl Client {
                 active: None,
                 draft: None,
             };
-            if results
-                .send(Ok(Response::Projects(worker.registry.projects.clone())))
-                .is_err()
-            {
+            if results.send(Ok(worker.load_workspace())).is_err() {
                 return;
             }
             let done = AtomicBool::new(false);
@@ -167,6 +171,31 @@ struct Worker {
     draft: Option<Draft>,
 }
 
+impl Worker {
+    fn load_workspace(&mut self) -> Response {
+        let restored = self
+            .registry
+            .startup_project()
+            .map(|path| {
+                let source = Draft::read(&path, false)?;
+                let project = source.parse(&source.text())?;
+                activate(
+                    &self.engine,
+                    &mut self.registry,
+                    &mut self.active,
+                    &mut Some(source),
+                    project,
+                )
+            })
+            .transpose();
+        Response::Loaded {
+            projects: self.registry.projects.clone(),
+            startup_page: self.registry.startup_page,
+            restored,
+        }
+    }
+}
+
 fn dispatch(
     engine: &Engine,
     registry: &mut Registry,
@@ -180,6 +209,10 @@ fn dispatch(
             .ok_or_else(|| Error::state("Choose a project first."))
     };
     match request {
+        Request::SetStartupPage(page) => {
+            registry.set_startup_page(page)?;
+            return Ok(Response::StartupPageSaved(page));
+        }
         Request::Control(session, action, target) => {
             if action != Action::Stop {
                 let loaded = current()?;
@@ -233,7 +266,10 @@ fn dispatch(
             let source = draft.as_ref().unwrap();
             let text = source.text();
             match source.parse(&text) {
-                Ok(project) => return activate(engine, registry, active, draft, project),
+                Ok(project) => {
+                    let board = activate(engine, registry, active, draft, project)?;
+                    return Ok(Response::Opened(board, registry.projects.clone()));
+                }
                 Err(error) => return Ok(Response::Editor(source.root.clone(), text, Some(error))),
             }
         }
@@ -242,7 +278,8 @@ fn dispatch(
                 .as_mut()
                 .ok_or_else(|| Error::state("Open the editor first."))?
                 .save(text)?;
-            return activate(engine, registry, active, draft, project);
+            let board = activate(engine, registry, active, draft, project)?;
+            return Ok(Response::Opened(board, registry.projects.clone()));
         }
     }
     let source = draft.as_ref().unwrap();
@@ -255,7 +292,7 @@ fn activate(
     active: &mut Option<Draft>,
     draft: &mut Option<Draft>,
     project: Project,
-) -> Result<Response> {
+) -> Result<Dashboard> {
     let source = draft
         .as_ref()
         .ok_or_else(|| Error::state("Missing project configuration."))?;
@@ -296,12 +333,9 @@ fn activate(
         engine.control(session, Action::Trust, None)?;
     }
     *active = draft.take();
-    Ok(Response::Opened(
-        Dashboard {
-            session,
-            project: info,
-            services,
-        },
-        registry.projects.clone(),
-    ))
+    Ok(Dashboard {
+        session,
+        project: info,
+        services,
+    })
 }

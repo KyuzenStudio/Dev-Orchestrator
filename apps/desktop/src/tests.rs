@@ -670,6 +670,60 @@ fn updates_are_manual_and_downloads_do_not_lock_navigation(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn startup_choice_applies_on_next_launch_and_never_starts_services(cx: &mut TestAppContext) {
+    use orchestrator_app::projects::StartupPage;
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join(FILE);
+    std::fs::write(
+        &config,
+        "version=1\nname='Demo'\n[[services]]\nid='app'\nname='App'\nprogram='unused'",
+    )
+    .unwrap();
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).startup_page, StartupPage::Welcome);
+        window.click("Settings", cx);
+        window.click("Last project", cx);
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).page, Page::Settings);
+        assert_eq!(view.read(cx).startup_page, StartupPage::LastProject);
+        window.click("Back", cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        assert!(view.read(cx).dashboard.is_some());
+    })
+    .unwrap();
+
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert_eq!(
+            view.read(cx).dashboard.as_ref().unwrap().project.name,
+            "Demo"
+        );
+        assert_eq!(view.read(cx).states[0].status, Status::Stopped);
+        assert!(window.find("Start all").visible());
+        window.click("Settings", cx);
+        window.click("Welcome", cx);
+        settle(&view, window, cx);
+        assert!(view.read(cx).dashboard.is_some());
+    })
+    .unwrap();
+
+    let (handle, view) = mount(cx, directory.path());
+    cx.update_window(handle, |_, window, cx| {
+        settle(&view, window, cx);
+        assert_eq!(view.read(cx).startup_page, StartupPage::Welcome);
+        assert!(view.read(cx).dashboard.is_none());
+        assert_eq!(view.read(cx).projects.len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn settings_fills_the_content_pane_without_covering_navigation(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -886,7 +940,7 @@ fn review_preserves_only_the_selected_launch_and_its_dependencies(cx: &mut TestA
         settle(&view, window, cx);
         assert_eq!(view.read(cx).states[2].status, Status::Running);
         window.click("Stop all", cx);
-        window.click("Stop all", cx);
+        window.click("confirm-stop-all", cx);
         assert_eq!(
             view.read(cx).stop_progress().as_deref(),
             Some("Stopping services · 3 of 3 remaining")
@@ -935,6 +989,82 @@ fn review_rejects_edits_before_approval_without_replaying_start(cx: &mut TestApp
         assert_eq!(view.read(cx).states[0].status, Status::Stopped);
     })
     .unwrap();
+}
+
+fn assert_modal_centered(window: &Window) {
+    let center = window.find("modal-panel").bounds().center();
+    let viewport = window.viewport_size();
+    assert!((center.x - viewport.width / 2.).abs() <= px(0.5));
+    assert!((center.y - viewport.height / 2.).abs() <= px(0.5));
+}
+
+#[gpui_kit::test]
+fn exit_confirmation_keeps_services_and_output_visible(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let helper = std::env::current_exe().unwrap();
+    std::fs::write(directory.path().join(FILE), format!(
+        "version=1\nname='Demo'\n[[services]]\nid='app'\nname='Test service'\nprogram='{}'\nargs=['--exact','tests::helper','--nocapture']\n[services.env]\nORCHESTRATOR_UI_TEST='yes'",
+        helper.display()
+    )).unwrap();
+    let (handle, view) = mount_at(cx, directory.path(), 1020., 680.);
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let service = visual.update(|window, cx| {
+        settle(&view, window, cx);
+        view.update(cx, |view, cx| {
+            view.handle(Intent::Open(directory.path().into()), window, cx)
+        });
+        settle(&view, window, cx);
+        window.click("Start all", cx);
+        window.click("Trust & start all", cx);
+        settle(&view, window, cx);
+        window.find("Stop").bounds()
+    });
+    assert!(!visual.simulate_close());
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).page, Page::Exit);
+        assert!(window.find("Stop and exit").visible());
+        assert_modal_centered(window);
+        assert_eq!(window.find("Stop").bounds(), service);
+        assert!(window.find("Pause").visible());
+        window.click("Stop", cx);
+        window.click("Pause", cx);
+        assert!(view.read(cx).pending.is_none());
+        assert!(!view.read(cx).console.paused);
+    });
+    cx.simulate_keystrokes(handle, "tab tab tab");
+    visual.update(|window, cx| {
+        assert!(
+            view.read(cx)
+                .confirmation_focus
+                .contains_focused(window, cx)
+        );
+    });
+    cx.simulate_keystrokes(handle, "escape");
+    visual.update(|_, cx| {
+        assert_eq!(view.read(cx).page, Page::Home);
+        assert!(view.read(cx).active());
+    });
+    assert!(!visual.simulate_close());
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("Stop and exit", cx);
+        assert_eq!(view.read(cx).pending, Some("Closing"));
+        assert!(window.try_find("Stop and exit").is_none());
+        assert!(window.find("Pause").visible());
+        assert_eq!(
+            view.read(cx).stop_progress().as_deref(),
+            Some("Closing · 1 of 1 remaining")
+        );
+    });
+    for _ in 0..500 {
+        visual.update(|window, cx| view.update(cx, |view, cx| view.poll(window, cx)));
+        if !cx.windows().contains(&handle) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("Window stayed open after Stop and exit");
 }
 
 #[gpui_kit::test]
@@ -1016,13 +1146,19 @@ fn dashboard_trust_control_and_logs(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
         assert!(view.read(cx).console.paused);
         assert!(window.find("open-address").visible());
+        let service = window.find("Stop").bounds();
         window.click("Stop all", cx);
         assert_eq!(view.read(cx).page, Page::Stop);
+        assert!(window.find("confirm-stop-all").visible());
+        assert_modal_centered(window);
+        assert_eq!(window.find("Stop").bounds(), service);
+        window.click("Resume", cx);
+        assert!(view.read(cx).console.paused);
         window.click("Back", cx);
         assert!(view.read(cx).pending.is_none());
         assert!(view.read(cx).active());
         window.click("Stop all", cx);
-        window.click("Stop all", cx);
+        window.click("confirm-stop-all", cx);
         assert_eq!(view.read(cx).page, Page::Home);
         assert_eq!(view.read(cx).pending, Some("Stopping all services"));
         assert!(window.try_find("Back").is_none());

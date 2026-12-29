@@ -1,5 +1,6 @@
 use super::*;
 use orchestrator_core::{Action, Status, config::FILE};
+use projects::StartupPage;
 use std::{fs, path::Path, time::Duration};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -81,7 +82,82 @@ fn project_order_and_pins_survive_registration_trust_and_restart() {
     client.submit(Request::Shutdown).unwrap();
     assert!(matches!(reply(&client), Response::Closed));
     let restored = Client::connect(catalog.path().into());
-    assert!(matches!(reply(&restored), Response::Projects(saved) if saved == entries));
+    assert!(
+        matches!(reply(&restored), Response::Loaded {projects, startup_page: StartupPage::Welcome, restored: Ok(None)} if projects == entries)
+    );
+}
+
+#[test]
+fn startup_tracks_the_last_opened_project_not_the_top_pin() {
+    let catalog = tempfile::tempdir().unwrap();
+    let connect = || Client::connect(catalog.path().into());
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    configure(first.path(), "First");
+    configure(second.path(), "Second");
+    let client = connect();
+    reply(&client);
+    for folder in [first.path(), second.path(), first.path()] {
+        client.submit(Request::Open(folder.into())).unwrap();
+        assert!(matches!(reply(&client), Response::Opened(..)));
+    }
+    client
+        .submit(Request::Arrange(
+            dunce::canonicalize(second.path()).unwrap(),
+            projects::ProjectChange::Pin(true),
+        ))
+        .unwrap();
+    reply(&client);
+    client
+        .submit(Request::SetStartupPage(StartupPage::LastProject))
+        .unwrap();
+    assert!(matches!(
+        reply(&client),
+        Response::StartupPageSaved(StartupPage::LastProject)
+    ));
+    let next = connect();
+    let Response::Loaded {
+        projects,
+        startup_page: StartupPage::LastProject,
+        restored: Ok(Some(board)),
+    } = reply(&next)
+    else {
+        panic!()
+    };
+    assert!(projects[0].pinned);
+    assert_eq!(projects[0].name, "Second");
+    assert_eq!(board.project.name, "First");
+    assert!(!board.project.trusted());
+    assert!(next.changes.try_recv().is_err());
+    fs::write(first.path().join(FILE), "invalid").unwrap();
+    assert!(
+        matches!(reply(&connect()), Response::Loaded {projects, restored: Err(_), ..} if projects.len() == 2)
+    );
+    fs::remove_file(first.path().join(FILE)).unwrap();
+    assert!(matches!(
+        reply(&connect()),
+        Response::Loaded {
+            restored: Err(_),
+            ..
+        }
+    ));
+    next.submit(Request::Remove(board.project.root)).unwrap();
+    assert!(matches!(reply(&next), Response::Removed(_, true)));
+    assert!(
+        matches!(reply(&connect()), Response::Loaded {projects, restored: Ok(None), ..} if projects.len() == 1)
+    );
+}
+
+#[test]
+fn legacy_registry_defaults_to_welcome_and_failed_setting_writes_are_not_applied() {
+    let catalog = tempfile::tempdir().unwrap();
+    let file = catalog.path().join("projects.toml");
+    fs::write(&file, "projects = []").unwrap();
+    let mut registry = projects::Registry::load(catalog.path().into()).unwrap();
+    assert_eq!(registry.startup_page, StartupPage::Welcome);
+    fs::write(&file, "projects = [] # external change").unwrap();
+    assert!(registry.set_startup_page(StartupPage::LastProject).is_err());
+    assert_eq!(registry.startup_page, StartupPage::Welcome);
 }
 
 #[test]
@@ -92,7 +168,7 @@ fn registration_navigation_and_changed_config() {
     configure(first.path(), "First");
     configure(other.path(), "Other");
     let client = Client::connect(catalog.path().into());
-    assert!(matches!(reply(&client),Response::Projects(entries) if entries.is_empty()));
+    assert!(matches!(reply(&client),Response::Loaded {projects, ..} if projects.is_empty()));
     for folder in [first.path(), other.path()] {
         client.submit(Request::Open(folder.into())).unwrap();
         let Response::Opened(board, _) = reply(&client) else {
@@ -108,7 +184,10 @@ fn registration_navigation_and_changed_config() {
     client.submit(Request::Shutdown).unwrap();
     assert!(matches!(reply(&client), Response::Closed));
     let client = Client::connect(catalog.path().into());
-    let Response::Projects(entries) = reply(&client) else {
+    let Response::Loaded {
+        projects: entries, ..
+    } = reply(&client)
+    else {
         panic!()
     };
     assert_eq!(entries.len(), 2);

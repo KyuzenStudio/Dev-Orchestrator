@@ -4,7 +4,7 @@ Native Windows x64 desktop launcher for local development processes. Register mu
 
 ## Portable installation
 
-Extract `Dev-Orchestrator-0.2.0-windows-x64.zip` and launch `dev-orchestrator.exe`. The UI runs natively without a developer toolchain or web server. Install the tools configured as services separately. Target: Windows 10/11 x64 with Direct3D 11, DirectWrite, Windows ICU (`icuuc.dll`) and the Microsoft Visual C++ v14 x64 runtime (`VCRUNTIME140.dll`). The portable package is unsigned and does not install runtimes. Tested locally on Windows 11, not on a clean OS or Windows 10.
+Extract `Dev-Orchestrator-0.2.1-windows-x64.zip` and launch `dev-orchestrator.exe`. The UI runs natively without a developer toolchain or web server. Install the tools configured as services separately. Target: Windows 10/11 x64 with Direct3D 11, DirectWrite, Windows ICU (`icuuc.dll`) and the Microsoft Visual C++ v14 x64 runtime (`VCRUNTIME140.dll`). The portable package is unsigned and does not install runtimes. Tested locally on Windows 11, not on a clean OS or Windows 10.
 
 ## Run and build
 
@@ -14,7 +14,7 @@ Use rustup on Windows x64 MSVC, Visual Studio C++ build tools and the Windows SD
 cargo run --locked -p dev-orchestrator
 cargo build --locked --release -p dev-orchestrator
 ./scripts/package.ps1
-./scripts/smoke.ps1 -Archive ./target/Dev-Orchestrator-0.2.0-windows-x64.zip
+./scripts/smoke.ps1 -Archive ./target/Dev-Orchestrator-0.2.1-windows-x64.zip
 ```
 
 The executable is `target/release/dev-orchestrator.exe`. The build embeds `apps/desktop/assets/icon.ico` and version resources. The scripts use PowerShell for packaging and verification only. The smoke check uses a new temporary directory, isolated LOCALAPPDATA and a system-only PATH; it does not remove installed system runtimes. For clean-install acceptance, repeat on a separate Windows system without developer tooling, verify the runtime prerequisites, then exercise project creation, trust, start, logs, stop and shutdown using disposable services.
@@ -23,7 +23,7 @@ The executable is `target/release/dev-orchestrator.exe`. The build embeds `apps/
 
 Run **Actions → Build Windows → Run workflow** or push to `main`. Download the **Dev-Orchestrator-windows-x64** artifact from the run. It contains the portable ZIP and the standalone updater EXE. The Windows job checks formatting, lints, tests and packages the app. Run the GUI smoke check locally on the extracted ZIP.
 
-Pushing a matching version tag (for example `v0.2.0`) also prepares a **draft** in GitHub Releases. Review and publish it manually. If you set the Actions repository variable `DEV_ORCHESTRATOR_RELEASE_REPO` to another `owner/repository`, the build targets that updater feed and skips the draft. Upload both files to that repository manually.
+Pushing a matching version tag (for example `v0.2.1`) also prepares a **draft** in GitHub Releases. Review and publish it manually. If you set the Actions repository variable `DEV_ORCHESTRATOR_RELEASE_REPO` to another `owner/repository`, the build targets that updater feed and skips the draft. Upload both files to that repository manually.
 
 ## Update the portable app
 
@@ -44,6 +44,8 @@ Keep the name `dev-orchestrator.exe` and use a writable folder. The previous ver
 For an existing project, stop services before using **Configure** or **Add Service**. Editing a service ID also updates its dependents. Use **Edit TOML** for advanced edits or multiline values; **Use form** returns to the form. Environment values are masked in the form, not encrypted in the file.
 
 On the welcome screen, press **Ctrl+O** to open a folder, **Ctrl+N** to create a configuration, or **Ctrl+,** for Settings. Click a recent project or use **Ctrl+1** through **Ctrl+9** in list order. Hover for the folder path or right-click to remove an entry. After opening a project, **Ctrl+O** opens the sidebar's Add project dialog. Hover over a service name for the full executable and working directory. Open **Settings** with **Ctrl+,** to switch to compact rows.
+
+In **Settings → Startup**, choose **Welcome** (default) or **Last project**. The choice is saved on this computer and takes effect the next time the app opens. Reopening a project does not run services or change the sidebar order. If the project was removed or cannot be loaded, the app shows Welcome instead.
 
 Choose **Open folder** for an existing `dev-orchestrator.toml` or **New configuration** for a new file. Fill in the executable, validate and save. Review the commands and choose **Trust only** or **Trust & start all**. To start a single service instead, go back and press its Start button. For an existing project, the first Start or Start all asks for approval and continues the selected launch without a second click. Approval covers the whole configuration, but starting one service only includes its dependencies. Names, paths and approved fingerprints are stored in `%LOCALAPPDATA%\DevOrchestrator\projects.toml`. Removing an entry never deletes the project. Example for an existing .NET backend and Bun frontend:
 
