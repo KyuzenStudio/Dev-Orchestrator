@@ -21,7 +21,11 @@ The executable is `target/release/dev-orchestrator.exe`. The build embeds `apps/
 
 ### GitHub Actions
 
-Run **Actions → Build Windows → Run workflow** or push to `main`. Download the **Dev-Orchestrator-windows-x64** artifact from the run. It contains the portable ZIP and the standalone updater EXE. The Windows job checks formatting, lints, tests and packages the app. Run the GUI smoke check locally on the extracted ZIP.
+Pushes to `main` check formatting, lint and run the tests without building a release package. A newer push cancels the previous check for that branch. Tag runs and manual runs are not canceled by branch pushes.
+
+To build a package manually, open **Actions → Build Windows → Run workflow** and enable **Build the portable ZIP and updater EXE**. Leave it unchecked to run checks only. Pushes to matching version tags always build a package. Download the **Dev-Orchestrator-windows-x64** artifact for the portable ZIP and standalone updater EXE. Run the GUI smoke check locally on the extracted ZIP.
+
+Successful runs cache the Cargo registry, Git dependencies and debug/release build outputs. Cache keys include the pinned toolchain, Cargo configuration, manifests, lockfiles and whether the run builds a release; fallback keys reuse compatible older outputs. The first run still builds from scratch. GitHub scopes tag caches to that tag, so new tags can reuse default-branch caches but not other tags' caches. A manual package build on `main` can warm the release cache for future tags.
 
 Pushing a matching version tag (for example `v0.2.2`) also prepares a **draft** in GitHub Releases. Review and publish it manually. If you set the Actions repository variable `DEV_ORCHESTRATOR_RELEASE_REPO` to another `owner/repository`, the build targets that updater feed and skips the draft. Upload both files to that repository manually.
 

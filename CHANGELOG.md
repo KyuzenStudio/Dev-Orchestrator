@@ -1,6 +1,12 @@
 # Changelog
 
-## v0.2.2 — Unreleased
+## Unreleased
+
+### Changed
+
+- Cache Rust dependencies and build outputs in Windows CI. Branch pushes run formatting, lint and tests; release packaging runs only for tags or an explicit manual request. New branch pushes cancel outdated checks without canceling tag or manual runs.
+
+## v0.2.2 — Release
 
 ### Added
 
